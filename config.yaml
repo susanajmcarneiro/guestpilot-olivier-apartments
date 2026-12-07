@@ -1,0 +1,31 @@
+name: GuestPilot
+version: "1.0.0"
+slug: guestpilot
+description: FastAPI service for booking imports and AI-assisted guest replies
+arch:
+  - aarch64
+startup: application
+boot: auto
+init: true
+ports:
+  8000/tcp: 8000
+ports_description:
+  8000/tcp: GuestPilot HTTP API
+watchdog: "http://[HOST]:[PORT:8000]/health"
+map:
+  - type: app_config
+    read_only: false
+options:
+  app_token: ""
+  google_sheet_id: ""
+  sync_google_sheet: false
+  sync_interval_seconds: 86400
+  ollama_url: ""
+  vision_model: "qwen3-vl:4b"
+schema:
+  app_token: password
+  google_sheet_id: str?
+  sync_google_sheet: bool
+  sync_interval_seconds: int(1,)
+  ollama_url: str?
+  vision_model: str

@@ -13,7 +13,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from apartment_import import DEFAULT_DB, SCHEMA, download_if_changed, fetch_sources, import_workbook
 
-SHEET_ID = "1PRCG-Zs-1Du0a5AlIgPLQ-3p7UB8JN_DQnTB0qzfdMI"
 DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 INTERVAL = 86400
@@ -43,13 +42,14 @@ def drive_metadata(session, file_id, fields, headers=None):
 
 
 def sync_sheet(db, session):
-    modified_time = drive_metadata(session, SHEET_ID, "modifiedTime")["modifiedTime"]
+    sheet_id = os.environ["PMS_GOOGLE_SHEET_ID"]
+    modified_time = drive_metadata(session, sheet_id, "modifiedTime")["modifiedTime"]
     if not isinstance(modified_time, str) or not modified_time:
         raise ValueError("Drive returned no spreadsheet modification time")
     last_sync = db.execute("SELECT modified_time FROM drive_sheet_sync WHERE id=1").fetchone()
     if last_sync == (modified_time,):
         return
-    with session.get(f"{DRIVE_FILES}/{SHEET_ID}/export", params={"mimeType": XLSX},
+    with session.get(f"{DRIVE_FILES}/{sheet_id}/export", params={"mimeType": XLSX},
                      timeout=45) as response:
         response.raise_for_status()
         import_workbook(db, BytesIO(response.content), queue_changes=True,

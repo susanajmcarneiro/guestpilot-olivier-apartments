@@ -211,7 +211,8 @@ def describe(image, model):
               "is visible. Mark illegible text as unclear.")
     payload = {"model": model, "prompt": prompt, "stream": False,
                "images": [base64.b64encode(image).decode()], "options": {"temperature": 0}}
-    req = Request("http://127.0.0.1:11434/api/generate", data=json.dumps(payload).encode(),
+    ollama_url = os.getenv("PMS_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    req = Request(f"{ollama_url}/api/generate", data=json.dumps(payload).encode(),
                   headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=360) as res:
         result = json.load(res)["response"].strip()

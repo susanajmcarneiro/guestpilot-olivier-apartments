@@ -1,5 +1,6 @@
 """Find named shops on the same street using a city-wide OpenStreetMap query."""
 import json
+import os
 import re
 import unicodedata
 from functools import lru_cache
@@ -32,7 +33,8 @@ def directory_matches(address, categories):
     street, _, city = address.partition(",")
     city = re.sub(r"^\s*\d{4}-\d{3}\s*", "", city.split(",")[-1]).strip()
     street = words(re.sub(r"\s+\d+\s*[A-Za-z]?\s*$", "", street))
-    directory = json.loads(Path(__file__).with_name("local_directory.json").read_text(encoding="utf-8"))
+    path = Path(os.getenv("PMS_LOCAL_DIRECTORY") or Path(__file__).with_name("local_directory.json"))
+    directory = json.loads(path.read_text(encoding="utf-8"))
     matches = []
     for row in directory["records"]:
         if (row["category"] in categories and words(row["city"]) == words(city)

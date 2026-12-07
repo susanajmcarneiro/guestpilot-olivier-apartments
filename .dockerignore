@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!requirements.txt
+!app/
+!app/apartment_guides.py
+!app/apartment_import.py
+!app/create_draft.py
+!app/draft_requests.py
+!app/equipment.py
+!app/ha_start.py
+!app/integration_api.py
+!app/local_search.py
+!app/online_apartments.py
+!app/property_guide.py
+!app/reply_generator.py
+!app/street_shops.py

@@ -21,3 +21,17 @@ __pycache__/
 .vscode/
 *.log
 report.html
+# Runtime files and private imports
+/config/
+/data/
+/.codex/
+auth.json
+credentials*.json
+*service-account*.json
+database.json
+local_directory.json
+OlivierApts*.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
