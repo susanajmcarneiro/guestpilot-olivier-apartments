@@ -25,6 +25,9 @@ report.html
 /config/
 /data/
 /.codex/
+/guestpilot/config/
+/guestpilot/data/
+/guestpilot/.codex/
 auth.json
 credentials*.json
 *service-account*.json

@@ -5,7 +5,7 @@ GuestPilot runs the existing FastAPI PMS import, conversation draft, queued draf
 ## Install from GitHub
 
 1. Use 64-bit Home Assistant OS on the Pi. Confirm that its architecture is `aarch64` in **Settings → System → Repairs → System information**.
-2. Review and publish the deployment files to the repository's default branch. The app manifest, Dockerfile, and repository manifest are at the repository root. Supervisor needs clone access to the repository. A public code-only repository URL works directly. If this repository is private, use a clone URL your Supervisor can access, or install a code-only checkout as a local app under `/addons/guestpilot`. Avoid embedding a GitHub access token in the repository URL.
+2. Review and publish the deployment files to the repository's default branch. Keep `repository.yaml` at the repository root. Supervisor uses `guestpilot/config.yaml` to discover the app and builds from `guestpilot/`, which contains the Dockerfile and application code. Supervisor needs clone access to the repository. A public code-only repository URL works directly. If this repository is private, use a clone URL your Supervisor can access, or copy the `guestpilot/` directory to `/addons/guestpilot` to install it as a local app. Avoid embedding a GitHub access token in the repository URL.
 3. In **Settings → Apps → Install app** (called **Add-ons → Add-on Store** on older releases), open the menu and choose **Repositories**. Add `https://github.com/susanajmcarneiro/guestpilot-olivier-apartments`, then open **GuestPilot** and select **Install**. The first build downloads ARM64 packages and may take a few minutes.
 4. Set `app_token` to a strong random secret in the app's **Configuration** tab. Save it and configure the PMS integration to send it as an `Authorization: Bearer …` header. Keep the port on a trusted network. Use a TLS reverse proxy or private tunnel if clients connect over an untrusted network.
 5. Under **Info**, enable **Start on boot** and **Watchdog**, then select **Start**. Check **Logs** for Uvicorn startup and visit `http://<home-assistant-ip>:8000/health`. It returns `{"status":"ok"}` once the API is listening. Open `/docs` for the endpoints and payload schemas.
@@ -44,6 +44,6 @@ Keep credentials, reservation exports, workbooks, and databases in local storage
 
 ## Install future updates
 
-1. Increase `version` in `config.yaml` for each release and publish the changes to the branch Supervisor tracks. Keep the same repository URL, app slug, and data paths.
+1. Increase `version` in `guestpilot/config.yaml` for each release and publish the changes to the branch Supervisor tracks. Keep the same repository URL, app slug, and data paths.
 2. Back up GuestPilot and its app configuration. Refresh the app store, then open GuestPilot and select **Update**. Supervisor rebuilds the image and retains its persistent mounts.
 3. Check `/health` and submit a synthetic draft after the restart. Check the app logs if the API starts but drafting or sync fails.
