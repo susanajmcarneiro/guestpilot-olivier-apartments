@@ -8,4 +8,4 @@ GuestPilot helps accommodation teams draft replies to guest messages. It uses bo
 
 GuestPilot is a FastAPI service. Once it’s running, open `/docs` for the API endpoints and request examples. Keep credentials and guest data in private storage.
 
-For Raspberry Pi setup, see the [Home Assistant deployment guide](HOME_ASSISTANT.md).
+See the [deployment guide](HOME_ASSISTANT.md) for Raspberry Pi setup and Cloudflare Tunnel.
