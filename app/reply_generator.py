@@ -333,7 +333,7 @@ def run_codex(context, instructions, web=False, photo=None, capture_answer=False
     env = os.environ.copy()
     for name in (
         "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL",
-        "PMS_DRAFT_API_TOKEN", "PMS_DATA_FILE",
+        "APP_TOKEN", "PMS_DATA_FILE",
     ):
         env.pop(name, None)
 
@@ -372,7 +372,7 @@ def run_codex(context, instructions, web=False, photo=None, capture_answer=False
     return draft
 
 
-def suggest_reply(context, photo=None):
+def generate_reply_draft(context, photo=None):
     instructions = INSTRUCTIONS
     if context.get("offers_lookup_available"):
         instructions += """

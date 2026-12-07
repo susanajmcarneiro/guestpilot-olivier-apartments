@@ -199,7 +199,7 @@ supported, using the passage IDs that support the instructions. Otherwise return
     return None
 
 
-def research(field, model, task, db, terms=""):
+def find_appliance_instructions(field, model, task, db, terms=""):
     key = json.dumps(["manual-v2", field.casefold(), model.casefold(), task.casefold()])
     db.execute("""CREATE TABLE IF NOT EXISTS equipment_answers
                (id TEXT PRIMARY KEY, evidence TEXT NOT NULL)""")
@@ -241,7 +241,7 @@ def research(field, model, task, db, terms=""):
     return evidence, label
 
 
-def equipment_context(apartment, messages, notes=None):
+def collect_appliance_context(apartment, messages, notes=None):
     if notes is None:
         notes = []
     path = Path(os.getenv("PMS_INFO_DB") or DEFAULT_DB)
@@ -289,7 +289,7 @@ def equipment_context(apartment, messages, notes=None):
                 model = codes[0]
             if model:
                 label = f"{model} ({apartment}, folha de cálculo)"
-                evidence, status = research(field, model, task, db, str(plan.get("terms", "")))
+                evidence, status = find_appliance_instructions(field, model, task, db, str(plan.get("terms", "")))
                 if evidence:
                     item["web_instructions"] = evidence
                     urls = ", ".join(evidence.get("sources") or [evidence["source"]])

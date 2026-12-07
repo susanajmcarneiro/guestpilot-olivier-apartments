@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from draft_api import DraftRequest, Id, app as draft_app, build_draft, prepare_photo, require_pms_token
+from app.create_draft import DraftRequest, Id, app as draft_app, build_draft, prepare_photo, require_pms_token
 
 jobs_router = APIRouter()
 
@@ -98,7 +98,7 @@ def expire_jobs():
             del jobs[job_id]
 
 
-def generate(job, request, booking, photo, photo_folder):
+def process_draft_job(job, request, booking, photo, photo_folder):
     with job_lock:
         job.result.status = "running"
     try:
@@ -122,7 +122,7 @@ def generate(job, request, booking, photo, photo_folder):
             photo_folder.cleanup()
 
 
-def enqueue(payload, photo=None, photo_folder=None):
+def enqueue_draft_job(payload, photo=None, photo_folder=None):
     messages = []
     for index, message in enumerate(payload.messages):
         text = (message.text or "").strip()
@@ -147,7 +147,7 @@ def enqueue(payload, photo=None, photo_folder=None):
                                 headers={"Retry-After": "5"})
         jobs[result.job_id] = job
         try:
-            worker.submit(generate, job, request, (reservation, {"timezone": "Europe/Lisbon"}),
+            worker.submit(process_draft_job, job, request, (reservation, {"timezone": "Europe/Lisbon"}),
                           photo, photo_folder)
         except RuntimeError as exc:
             del jobs[result.job_id]
@@ -163,7 +163,7 @@ PREFIX = "/api/v1/pms/draft-jobs"
           dependencies=AUTH)
 def submit_draft(payload: PMSRequest, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return enqueue(payload)
+    return enqueue_draft_job(payload)
 
 
 @jobs_router.post(PREFIX + "/photo", status_code=202, response_model=JobResult,
@@ -181,7 +181,7 @@ def submit_photo(
     try:
         path = Path(folder.name, "guest.jpg")
         prepare_photo(photo.file, path)
-        result = enqueue(payload, path, folder)
+        result = enqueue_draft_job(payload, path, folder)
     except Exception:
         folder.cleanup()
         raise
@@ -201,6 +201,6 @@ def read_draft_job(job_id: UUID, response: Response):
         return job.result.model_copy()
 
 
-# Compatibility for existing services started with pms_connection:app.
+# Compatibility for existing services started with draft_requests:app.
 app = FastAPI(title="Olivier Apartments Draft Jobs", lifespan=draft_app.router.lifespan_context)
 app.include_router(jobs_router)

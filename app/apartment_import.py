@@ -329,7 +329,7 @@ def words(text):
     return set(re.findall(r"[^\W_]+", plain)) - set("a the is how to do i my can in or de da e o do a an of it and for".split())
 
 
-def lookup(apartment_id, question, database=None, *, include_passages=True):
+def find_apartment_facts(apartment_id, question, database=None, *, include_passages=True):
     """Return up to three matching facts or passages for this apartment."""
     path = Path(database or os.getenv("PMS_INFO_DB") or DEFAULT_DB)
     if not path.is_file():
@@ -388,7 +388,7 @@ def main():
     query.add_argument("question")
     args = parser.parse_args()
     if args.command == "ask":
-        print(json.dumps(lookup(args.apartment,args.question,args.db), ensure_ascii=False, indent=2))
+        print(json.dumps(find_apartment_facts(args.apartment,args.question,args.db), ensure_ascii=False, indent=2))
         return
     with closing(sqlite3.connect(args.db)) as db:
         db.execute("PRAGMA foreign_keys=ON")

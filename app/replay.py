@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from apartment_import import DEFAULT_DB
-from draft_api import DraftRequest, Id, Message, build_draft
+from app.create_draft import DraftRequest, Id, Message, build_draft
 from reply_generator import run_codex
 
 

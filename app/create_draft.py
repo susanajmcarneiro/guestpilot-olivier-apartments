@@ -17,10 +17,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from property_guide import official, read_offers
-from equipment import equipment_context
-from apartment_import import lookup
+from equipment import collect_appliance_context
+from apartment_import import find_apartment_facts
 from apartment_guides import find_passages
-from reply_generator import CodexUnavailable, DraftError, DraftTimeout, research_places, suggest_reply
+from reply_generator import CodexUnavailable, DraftError, DraftTimeout, research_places, generate_reply_draft
 
 app = FastAPI(title="Olivier Apartments Draft API")
 DATABASE_FILE = Path(__file__).resolve().with_name("database.json")
@@ -76,9 +76,9 @@ def load_booking(path: Path, reservation_id: str) -> tuple[dict, dict]:
 def require_pms_token(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> None:
-    token = os.getenv("PMS_DRAFT_API_TOKEN")
+    token = os.getenv("APP_TOKEN")
     if not token:
-        raise HTTPException(503, "Set PMS_DRAFT_API_TOKEN on the draft service.")
+        raise HTTPException(503, "Set APP_TOKEN on the draft service.")
     if credentials is None or not compare_digest(
         credentials.credentials.encode(), token.encode()
     ):
@@ -119,10 +119,10 @@ def build_draft(
         "local_time": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="minutes"),
     }
     try:
-        equipment = equipment_context(reservation["apt_id"], context["messages"], notes)
+        equipment = collect_appliance_context(reservation["apt_id"], context["messages"], notes)
         if equipment:
             context["equipment"] = equipment
-        workbook_facts = lookup(reservation["apt_id"], request.messages[-1].text,
+        workbook_facts = find_apartment_facts(reservation["apt_id"], request.messages[-1].text,
                                 include_passages=not equipment)
         if workbook_facts:
             context["workbook_facts"] = workbook_facts
@@ -140,7 +140,7 @@ def build_draft(
     try:
         guide_url = context["apartment"].pop("property_guide", "")
         context["offers_lookup_available"] = True
-        draft = suggest_reply(context, photo=photo)
+        draft = generate_reply_draft(context, photo=photo)
         del context["offers_lookup_available"]
         if draft.strip() == "LOOKUP_PROPERTY_GUIDE":
             offers = ""
@@ -149,13 +149,13 @@ def build_draft(
             context["property_offers"] = {"text": offers[:60000], "url": guide_url} if offers else {}
             notes.append("Consultado o guia de ofertas do alojamento." if offers else
                          "Guia de ofertas indisponível.")
-            draft = suggest_reply(context, photo=photo)
+            draft = generate_reply_draft(context, photo=photo)
             if draft.strip().startswith("SEARCH_PLACES"):
                 query = draft.strip()[len("SEARCH_PLACES"):].strip(" :\n")
                 # The export combines the public street address, private flat and postcode.
                 address = str(apartment.get("apt_address") or "")
                 if not address:
-                    address = next((fact["value"] for fact in lookup(reservation["apt_id"], "Morada",
+                    address = next((fact["value"] for fact in find_apartment_facts(reservation["apt_id"], "Morada",
                                    include_passages=False) if fact["field"].split()[0] == "Morada"), "")
                 # Search from the public street and postcode. Drop the private unit.
                 street = address.split(",")[0].splitlines()[0].strip() if address.strip() else ""
@@ -188,7 +188,7 @@ def build_draft(
                     notes.append(search_note)
                 # End the lookup phase before requesting the final guest-facing text.
                 del context["property_offers"]
-                draft = suggest_reply(context, photo=photo)
+                draft = generate_reply_draft(context, photo=photo)
     except CodexUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except DraftTimeout as exc:

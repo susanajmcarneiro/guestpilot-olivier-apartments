@@ -24,7 +24,7 @@ def main():
         p.error('Check dates and limit.')
     from apartment_import import DEFAULT_DB
     from property_guide import INBOX_DB
-    from draft_api import DraftRequest, build_draft
+    from app.create_draft import DraftRequest, build_draft
     inventory = Path(os.getenv('PMS_INFO_DB') or DEFAULT_DB).resolve()
     inbox = Path(os.getenv('PMS_INBOX_DB') or INBOX_DB).resolve()
     with closing(sqlite3.connect(inventory.as_uri()+'?mode=ro', uri=True)) as db:

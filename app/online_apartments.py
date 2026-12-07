@@ -150,7 +150,7 @@ async def lifespan(application):
 
 def __getattr__(name):
     if name == "app":
-        from draft_api import app
+        from app.create_draft import app
         app.state.enable_drive_sync = True
         return app
     raise AttributeError(name)

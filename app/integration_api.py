@@ -1,4 +1,4 @@
-"""Entradas JSON para unidades, reservas e propostas de resposta."""
+"""API for receiving apartment, reservation and conversation data, storing relevant information in a local database, and returning AI-generated draft replies."""
 import json
 import os
 import sqlite3
@@ -11,8 +11,8 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from draft_api import APARTMENT_FIELDS, DraftRequest, Id, Message, build_draft
-from pms_connection import AUTH, SuggestedMessage, jobs_router
+from app.create_draft import APARTMENT_FIELDS, DraftRequest, Id, Message, build_draft
+from app.draft_requests import AUTH, SuggestedMessage, jobs_router
 from online_apartments import lifespan
 
 app = FastAPI(title="Olivier Apartments", lifespan=lifespan)
@@ -94,7 +94,6 @@ class Proposal(BaseModel):
     staff_note: str
 
 
-# Os históricos contêm mensagens com mais de 4000 caracteres.
 class FullMessage(Message):
     text: str = Field(min_length=1)
 
@@ -129,7 +128,7 @@ def save_records(table, records):
 
 
 @router.post("/units")
-def load_units(payload: ApartmentExport | list[Apartment]):
+def save_lodging_units(payload: ApartmentExport | list[Apartment]):
     rows = (payload.apartments.items() if isinstance(payload, ApartmentExport)
             else ((unit.apt_id, unit.model_extra) for unit in payload))
     def normalize(fields):
@@ -147,7 +146,7 @@ def load_units(payload: ApartmentExport | list[Apartment]):
 
 
 @router.post("/bookings")
-def load_bookings(payload: list[Reservation]):
+def save_bookings(payload: list[Reservation]):
     def facts(row):
         return {"apt_id": row.apt_id, "arrival": row.arrival.isoformat(),
                 "departure": row.departure.isoformat(), "n_days": (row.departure - row.arrival).days,
@@ -156,7 +155,7 @@ def load_bookings(payload: list[Reservation]):
 
 
 @router.post("/conversations/draft", response_model=Proposal)
-def propose(payload: Conversation | Annotated[list[Conversation], Field(min_length=1, max_length=1)],
+def draft_conversation_reply(payload: Conversation | Annotated[list[Conversation], Field(min_length=1, max_length=1)],
             response: Response):
     conversation = payload[0] if isinstance(payload, list) else payload
     latest = conversation.Messages[-1]
@@ -193,8 +192,8 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     folder = parser.parse_args().folder
     for name, schema, save in [
-        ("OlivierAptsLodingUnits.json", list[Apartment], load_units),
-        ("OlivierAptsBookings.json", list[Reservation], load_bookings),
+        ("OlivierAptsLodingUnits.json", list[Apartment], save_lodging_units),
+        ("OlivierAptsBookings.json", list[Reservation], save_bookings),
     ]:
         raw = (folder / name).read_bytes()
         try:
