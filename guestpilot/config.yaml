@@ -1,5 +1,5 @@
 name: GuestPilot
-version: "1.0.2"
+version: "1.0.4"
 slug: guestpilot
 description: FastAPI service for booking imports and AI-assisted guest replies
 arch:
@@ -17,6 +17,8 @@ map:
     read_only: false
 options:
   app_token: ""
+  pms_callback_url: ""
+  pms_callback_token: ""
   google_sheet_id: ""
   sync_google_sheet: false
   sync_interval_seconds: 86400
@@ -24,6 +26,8 @@ options:
   vision_model: "qwen3-vl:4b"
 schema:
   app_token: password
+  pms_callback_url: str?
+  pms_callback_token: password?
   google_sheet_id: str?
   sync_google_sheet: bool
   sync_interval_seconds: int(1,)

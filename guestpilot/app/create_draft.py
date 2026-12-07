@@ -1,31 +1,31 @@
-"""HTTP interface between the PMS Inbox and the reply generator."""
+"""Shared authentication, photo preparation and reply generation for the PMS API."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import json
 import os
 import re
 import sqlite3
-from tempfile import TemporaryDirectory
 from io import BytesIO
 from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Form, File, UploadFile
+from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StringConstraints
 
 from property_guide import official, read_offers
 from equipment import collect_appliance_context
 from apartment_import import find_apartment_facts
 from apartment_guides import find_passages
-from reply_generator import CodexUnavailable, DraftError, DraftTimeout, research_places, generate_reply_draft
+from reply_generator import (
+    CodexUnavailable, DraftError, DraftTimeout, generate_reply_draft, research_places,
+    verify_reply_language,
+)
 
-app = FastAPI(title="Olivier Apartments Draft API")
-DATABASE_FILE = Path(__file__).resolve().with_name("database.json")
 bearer = HTTPBearer(auto_error=False)
 MAX_PHOTO_BYTES = 10 * 1024**2
+PHOTO_PLACEHOLDER = "[Image attached]"
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
@@ -54,26 +54,6 @@ class DraftResponse(BaseModel):
     staff_note: str
 
 
-def load_booking(path: Path, reservation_id: str) -> tuple[dict, dict]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        reservations = data["reservations"]
-        apartments = data["apartments"]
-        if not isinstance(reservations, dict) or not isinstance(apartments, dict):
-            raise ValueError("Invalid export structure")
-        reservation = reservations.get(reservation_id)
-        if reservation is None:
-            raise HTTPException(404, "Reservation not found.")
-        if not isinstance(reservation, dict):
-            raise ValueError("Invalid reservation")
-        apartment = apartments.get(reservation["apt_id"])
-        if not isinstance(apartment, dict):
-            raise ValueError("Invalid apartment")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise HTTPException(503, "Booking data is unavailable.") from exc
-    return reservation, apartment
-
-
 def require_pms_token(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> None:
@@ -89,29 +69,15 @@ def require_pms_token(
         )
 
 
-@app.post(
-    "/api/v1/draft-replies",
-    response_model=DraftResponse,
-    dependencies=[Depends(require_pms_token)],
-)
-def draft_reply(request: DraftRequest) -> DraftResponse:
-    return build_draft(request)
-
-
 def build_draft(
     request: DraftRequest,
-    photo: Path | tuple[Path, ...] | None = None,
     *,
-    booking: tuple[dict, dict] | None = None,
+    booking: tuple[dict, dict],
     photos_by_message: dict[int, Path] | None = None,
 ) -> DraftResponse:
     if request.messages[-1].sender != "guest":
         raise HTTPException(422, "The last message must be from a guest.")
 
-    if booking is None:
-        data_file = os.getenv("PMS_DATA_FILE")
-        path = Path(data_file) if data_file else DATABASE_FILE
-        booking = load_booking(path, request.reservation_id)
     reservation, apartment = booking
     notes = []
     context = {
@@ -120,10 +86,14 @@ def build_draft(
         "apartment": {key: value for key, value in apartment.items() if key in APARTMENT_FIELDS},
         "local_time": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="minutes"),
     }
+    photo = None
     if photos_by_message:
         photo = tuple(photos_by_message.values())
         for number, message_index in enumerate(photos_by_message, start=1):
-            context["messages"][message_index]["photo_number"] = number
+            message = context["messages"][message_index]
+            message["photo_number"] = number
+            if message["body"] == PHOTO_PLACEHOLDER:
+                message["photo_only"] = True
     try:
         equipment = collect_appliance_context(reservation["apt_id"], context["messages"], notes)
         if equipment:
@@ -195,6 +165,7 @@ def build_draft(
                 # End the lookup phase before requesting the final guest-facing text.
                 del context["property_offers"]
                 draft = generate_reply_draft(context, photo=photo)
+        verify_reply_language(context["messages"], draft)
     except CodexUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except DraftTimeout as exc:
@@ -209,31 +180,6 @@ def build_draft(
     if not notes:
         notes.append(f"Foram consultados os dados da reserva e do apartamento {reservation['apt_id']}.")
     return DraftResponse(draft=draft, staff_note="\n".join(notes))
-
-
-PHOTO_EXAMPLE = json.dumps({
-    "conversation_id": "CHAT-01", "reservation_id": "RES-01",
-    "messages": [
-        {"sender": "guest", "text": "How do I heat food for 30 seconds?"},
-        {"sender": "guest", "text": "I’ve attached a photo of the controls."},
-    ],
-})
-
-
-@app.post("/api/v1/draft-replies/photo", response_model=DraftResponse,
-          dependencies=[Depends(require_pms_token)])
-def draft_with_photo(
-    photo: Annotated[UploadFile, File(description="Guest photo (JPEG, PNG or WebP, up to 10 MiB)")],
-    request_json: Annotated[str, Form(description="Booking IDs and conversation, including the original question")] = PHOTO_EXAMPLE,
-) -> DraftResponse:
-    try:
-        request = DraftRequest.model_validate_json(request_json)
-    except ValidationError as exc:
-        raise HTTPException(422, "Check the IDs and messages in request_json.") from exc
-    with TemporaryDirectory(prefix="guest-photo-") as folder:
-        path = Path(folder, "controls.jpg").resolve()
-        prepare_photo(photo.file, path)
-        return build_draft(request, path)
 
 
 def prepare_photo(file, path: Path) -> None:

@@ -1,11 +1,10 @@
-"""The script Docker runs when Home Assistant starts GuestPilot. It reads the Home Assistant settings, tells GuestPilot where to find its databases and credentials, and starts the existing API on port 8000. It also adds a /health endpoint so Home Assistant can check whether the service is running."""
+"""Configure and start the GuestPilot Home Assistant add-on."""
 
 import json
 import os
 from pathlib import Path
 
 import uvicorn
-from fastapi.routing import APIRoute
 
 DATA = Path("/data")
 CONFIG = Path("/config")
@@ -22,9 +21,10 @@ def configure(data=DATA, config=CONFIG):
         "PMS_INBOX_DB": str(data / "pms_inbox.sqlite3"),
         "PMS_INFO_DB": str(data / "apartment_info.sqlite3"),
         "PMS_GUIDES_DB": str(data / "apartment_guides.sqlite3"),
-        "PMS_DATA_FILE": str(config / "database.json"),
         "PMS_LOCAL_DIRECTORY": str(config / "local_directory.json"),
         "APP_TOKEN": options.get("app_token") or "",
+        "PMS_CALLBACK_URL": options.get("pms_callback_url") or "",
+        "PMS_CALLBACK_TOKEN": options.get("pms_callback_token") or "",
     })
     for name, option in {
         "PMS_OLLAMA_URL": "ollama_url",
@@ -46,16 +46,7 @@ def configure(data=DATA, config=CONFIG):
 def main():
     configure()
 
-    from app.create_draft import app as draft_app
     from app.integration_api import app
-
-    for route in draft_app.router.routes:
-        if isinstance(route, APIRoute):
-            app.router.routes.append(route)
-
-    @app.get("/health", include_in_schema=False)
-    def health():
-        return {"status": "ok"}
 
     uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
 

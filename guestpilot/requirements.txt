@@ -8,6 +8,5 @@ playwright==1.65.2
 pydantic==2.14.4
 pymupdf==1.28.2
 pypdf==6.21.4
-python-multipart==0.0.34
 requests==2.34.2
 uvicorn==0.54.0

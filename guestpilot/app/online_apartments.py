@@ -148,14 +148,6 @@ async def lifespan(application):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def __getattr__(name):
-    if name == "app":
-        from app.create_draft import app
-        app.state.enable_drive_sync = True
-        return app
-    raise AttributeError(name)
-
-
 if __name__ == "__main__":
     import argparse
 
