@@ -25,6 +25,7 @@ from reply_generator import CodexUnavailable, DraftError, DraftTimeout, research
 app = FastAPI(title="Olivier Apartments Draft API")
 DATABASE_FILE = Path(__file__).resolve().with_name("database.json")
 bearer = HTTPBearer(auto_error=False)
+MAX_PHOTO_BYTES = 10 * 1024**2
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
@@ -99,9 +100,10 @@ def draft_reply(request: DraftRequest) -> DraftResponse:
 
 def build_draft(
     request: DraftRequest,
-    photo: Path | None = None,
+    photo: Path | tuple[Path, ...] | None = None,
     *,
     booking: tuple[dict, dict] | None = None,
+    photos_by_message: dict[int, Path] | None = None,
 ) -> DraftResponse:
     if request.messages[-1].sender != "guest":
         raise HTTPException(422, "The last message must be from a guest.")
@@ -118,6 +120,10 @@ def build_draft(
         "apartment": {key: value for key, value in apartment.items() if key in APARTMENT_FIELDS},
         "local_time": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="minutes"),
     }
+    if photos_by_message:
+        photo = tuple(photos_by_message.values())
+        for number, message_index in enumerate(photos_by_message, start=1):
+            context["messages"][message_index]["photo_number"] = number
     try:
         equipment = collect_appliance_context(reservation["apt_id"], context["messages"], notes)
         if equipment:
@@ -233,8 +239,8 @@ def draft_with_photo(
 def prepare_photo(file, path: Path) -> None:
     from PIL import Image, ImageOps
 
-    data = file.read(10 * 1024**2 + 1)
-    if len(data) > 10 * 1024**2:
+    data = file.read(MAX_PHOTO_BYTES + 1)
+    if len(data) > MAX_PHOTO_BYTES:
         raise HTTPException(413, "Choose a photo smaller than 10 MiB.")
     try:
         with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as original:

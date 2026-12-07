@@ -1,8 +1,6 @@
 """API for receiving apartment, reservation and conversation data, storing relevant information in a local database, and returning AI-generated draft replies."""
 import json
 import os
-import sqlite3
-from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
@@ -13,6 +11,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, mode
 
 from app.create_draft import APARTMENT_FIELDS, DraftRequest, Id, Message, build_draft
 from app.draft_requests import AUTH, SuggestedMessage, jobs_router
+from app.pms_inbox import database, load_imported_booking
 from online_apartments import lifespan
 
 app = FastAPI(title="Olivier Apartments", lifespan=lifespan)
@@ -102,18 +101,6 @@ class ExportDraft(DraftRequest):
     messages: list[FullMessage] = Field(min_length=1, max_length=30)
 
 
-@contextmanager
-def database():
-    path = os.getenv("PMS_INBOX_DB") or Path(__file__).with_name("pms_inbox.sqlite3")
-    try:
-        with closing(sqlite3.connect(path, timeout=10)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, facts TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS bookings(id TEXT PRIMARY KEY, facts TEXT NOT NULL)")
-            yield db
-    except sqlite3.Error as exc:
-        raise HTTPException(503, "Base de dados indisponível.") from exc
-
-
 def save_records(table, records):
     with database() as db:
         seen = set()
@@ -161,15 +148,7 @@ def draft_conversation_reply(payload: Conversation | Annotated[list[Conversation
     latest = conversation.Messages[-1]
     if latest.sender != "G" or not (latest.text or "").strip():
         raise HTTPException(422, "A última mensagem deve conter texto do hóspede (G).")
-    with database() as db:
-        row = db.execute("SELECT facts FROM bookings WHERE id=?", (str(conversation.booking_id),)).fetchone()
-        if row is None:
-            raise HTTPException(404, "Reserva por carregar.")
-        booking = json.loads(row[0])
-        row = db.execute("SELECT facts FROM units WHERE id=?", (booking["apt_id"],)).fetchone()
-        if row is None:
-            raise HTTPException(404, f"Unidade por carregar: {booking['apt_id']}")
-        unit = {"timezone": "Europe/Lisbon", **json.loads(row[0])}
+    booking, unit = load_imported_booking(conversation.booking_id)
     messages = [FullMessage(sender="guest" if m.sender == "G" else "staff", text=m.text.strip())
                 for m in conversation.Messages if m.text and m.text.strip()]
     request = ExportDraft(conversation_id=str(conversation.conversation_id),

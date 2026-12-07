@@ -11,6 +11,7 @@
 !app/integration_api.py
 !app/local_search.py
 !app/online_apartments.py
+!app/pms_inbox.py
 !app/property_guide.py
 !app/reply_generator.py
 !app/street_shops.py
