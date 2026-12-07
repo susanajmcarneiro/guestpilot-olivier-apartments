@@ -1,0 +1,7 @@
+__pycache__/
+.DS_Store
+.env
+.env.*
+!.env.example
+ia-agent-google-key.json
+apartment_info.sqlite3*
