@@ -9,9 +9,13 @@ from pathlib import Path
 from fastapi import HTTPException
 
 
+def database_path():
+    return Path(os.getenv("PMS_INBOX_DB") or Path(__file__).with_name("pms_inbox.sqlite3")).resolve()
+
+
 @contextmanager
-def database():
-    path = os.getenv("PMS_INBOX_DB") or Path(__file__).with_name("pms_inbox.sqlite3")
+def database(path=None):
+    path = path or database_path()
     try:
         with closing(sqlite3.connect(path, timeout=10)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, facts TEXT NOT NULL)")

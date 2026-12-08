@@ -1,6 +1,7 @@
 """Configure and start the GuestPilot Home Assistant add-on."""
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -16,6 +17,15 @@ def configure(data=DATA, config=CONFIG):
     codex_home = config / "codex"
     codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    callback_url = options.get("pms_callback_url")
+    callback_token = options.get("pms_callback_token")
+    if any(value is not None and (not isinstance(value, str) or "\x00" in value)
+           for value in (callback_url, callback_token)):
+        logging.getLogger(__name__).warning(
+            "PMS callback delivery disabled because the callback options are invalid. Polling remains available."
+        )
+        callback_url = callback_token = None
+
     os.environ.update({
         "CODEX_HOME": str(codex_home),
         "PMS_INBOX_DB": str(data / "pms_inbox.sqlite3"),
@@ -23,8 +33,8 @@ def configure(data=DATA, config=CONFIG):
         "PMS_GUIDES_DB": str(data / "apartment_guides.sqlite3"),
         "PMS_LOCAL_DIRECTORY": str(config / "local_directory.json"),
         "APP_TOKEN": options.get("app_token") or "",
-        "PMS_CALLBACK_URL": options.get("pms_callback_url") or "",
-        "PMS_CALLBACK_TOKEN": options.get("pms_callback_token") or "",
+        "PMS_CALLBACK_URL": callback_url or "",
+        "PMS_CALLBACK_TOKEN": callback_token or "",
     })
     for name, option in {
         "PMS_OLLAMA_URL": "ollama_url",

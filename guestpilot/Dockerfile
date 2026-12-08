@@ -5,7 +5,7 @@ ARG CODEX_SHA256=0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates chromium curl fonts-liberation tzdata \
+        ca-certificates chromium curl fonts-liberation tini tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && curl --fail --silent --show-error --location \
         "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-aarch64-unknown-linux-musl.tar.gz" \
@@ -27,4 +27,5 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
 COPY app/ ./app/
 EXPOSE 8000
+ENTRYPOINT ["/usr/bin/tini", "-e", "143", "--"]
 CMD ["python", "-m", "app.ha_start"]

@@ -1,34 +1,44 @@
-"""API for receiving apartment, reservation and conversation data, storing relevant information in a local database, and returning AI-generated draft replies."""
+"""API for receiving apartment, reservation and conversation data, storing relevant information in a local database, and returning AI-generated replies."""
 import json
 import os
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from app.create_draft import APARTMENT_FIELDS, Id
-from app.draft_requests import AUTH, callback_settings, jobs_router
+from app.create_reply import APARTMENT_FIELDS, Id
+from app.reply_requests import AUTH, jobs_router, reply_jobs_lifespan
 from app.pms_inbox import database
+from app.openapi_30 import convert_openapi
 from online_apartments import lifespan as drive_lifespan
 
 
 @asynccontextmanager
 async def lifespan(application):
-    application.state.pms_callback = callback_settings()
-    async with drive_lifespan(application):
+    async with drive_lifespan(application), reply_jobs_lifespan(application):
         yield
 
 
-app = FastAPI(title="GuestPilot", version="1.0.3", lifespan=lifespan,
+app = FastAPI(title="GuestPilot", version="1.0.5", lifespan=lifespan,
               redoc_url=None, swagger_ui_oauth2_redirect_url=None)
 
 
+@app.get("/openapi-3.0.json", include_in_schema=False)
+def openapi_30():
+    return convert_openapi(app.openapi(), "https://olivierapts.tail217ce1.ts.net")
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"]
+
+
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def health() -> HealthResponse:
+    return HealthResponse(status="ok")
 
 
 app.state.enable_drive_sync = os.getenv("PMS_SYNC_GOOGLE_SHEET") == "1"
@@ -111,6 +121,10 @@ class Reservation(BaseModel):
         return self
 
 
+class ImportResponse(BaseModel):
+    processed: int
+
+
 def replace_records(table, records):
     snapshot = {}
     for key, facts in records:
@@ -124,11 +138,11 @@ def replace_records(table, records):
     with database() as db:
         db.execute(f"DELETE FROM {table}")
         db.executemany(f"INSERT INTO {table}(id,facts) VALUES (?,?)", snapshot.items())
-    return {"processed": len(snapshot)}
+    return ImportResponse(processed=len(snapshot))
 
 
-@router.post("/SetLodgingUnit", description="Replace the entire PMS lodging-unit dataset. An empty snapshot clears it.")
-def save_lodging_units(payload: ApartmentExport | list[Apartment]):
+@router.post("/SetLodgingUnits", description="Replace the entire PMS lodging-unit dataset. An empty snapshot clears it.")
+def save_lodging_units(payload: ApartmentExport | list[Apartment]) -> ImportResponse:
     rows = (payload.apartments.items() if isinstance(payload, ApartmentExport)
             else ((unit.apt_id, unit.model_extra) for unit in payload))
     def normalize(fields):
@@ -146,7 +160,7 @@ def save_lodging_units(payload: ApartmentExport | list[Apartment]):
 
 
 @router.post("/SetBookings", description="Replace the entire PMS booking dataset. An empty list clears it.")
-def save_bookings(payload: list[Reservation]):
+def save_bookings(payload: list[Reservation]) -> ImportResponse:
     def facts(row):
         return {"apt_id": row.apt_id, "arrival": row.arrival.isoformat(),
                 "departure": row.departure.isoformat(), "n_days": (row.departure - row.arrival).days,
@@ -173,4 +187,4 @@ if __name__ == "__main__":
             data = json.loads(raw, object_pairs_hook=unique_json_object)
         except UnicodeDecodeError:
             data = json.loads(raw.decode("cp1252"), object_pairs_hook=unique_json_object)
-        print(name, save(TypeAdapter(schema).validate_python(data)))
+        print(name, save(TypeAdapter(schema).validate_python(data)).model_dump())

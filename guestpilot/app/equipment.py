@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 
 from apartment_guides import find_passages
 from apartment_import import DEFAULT_DB, URL, download, public_appliance, words
-from reply_generator import DraftError, run_codex
+from reply_generator import ReplyError, run_codex
 
 #
 PLAN = """Use the conversation to identify appliance questions in any language.
@@ -288,12 +288,12 @@ def find_appliance_instructions(field, model, task, db, terms=""):
                     image = answer.get("image_url")
                     evidence = product_photo_steps(field, model, task, photo_source,
                                                    image if isinstance(image, str) else None)
-    except (DraftError, ValueError):
+    except (ReplyError, ValueError):
         status = "A pesquisa online do Codex falhou"
     if evidence is None:
         try:
             evidence, status = search_manuals(payload, terms)
-        except (DraftError, OSError, ValueError):
+        except (ReplyError, OSError, ValueError):
             return None, "A pesquisa online de manuais não pôde ser concluída"
     if evidence is None:
         return None, status
@@ -322,9 +322,9 @@ def collect_appliance_context(apartment, messages, notes=None):
             raw_plan = run_codex({"inventory":inventory, "messages":messages}, PLAN)
             plans = json.loads(raw_plan.strip().removeprefix("```json").removesuffix("```").strip())
         except ValueError as exc:
-            raise DraftError("Codex returned an unreadable equipment selection.") from exc
+            raise ReplyError("Codex returned an unreadable equipment selection.") from exc
         if not isinstance(plans, list):
-            raise DraftError("Codex returned an invalid equipment selection.")
+            raise ReplyError("Codex returned an invalid equipment selection.")
         results = []
         for plan in plans:
             if not isinstance(plan,dict):

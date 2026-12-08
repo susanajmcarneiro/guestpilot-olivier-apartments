@@ -1,9 +1,10 @@
-"""Synchronise the draft API inventory from Drive, or run one immediate check."""
+"""Synchronise the reply API inventory from Drive, or run one immediate check."""
 import asyncio
 import fcntl
 import logging
 import os
 import re
+import signal
 import sqlite3
 import sys
 from contextlib import asynccontextmanager, closing
@@ -121,14 +122,24 @@ async def monitor(interval):
     while True:
         started = asyncio.get_running_loop().time()
         try:
-            process = await asyncio.create_subprocess_exec(sys.executable, __file__, "--sync")
+            process = await asyncio.create_subprocess_exec(sys.executable, __file__, "--sync",
+                                                           start_new_session=True)
             try:
                 if await process.wait():
                     log.warning("Apartment synchronisation had failures. The next check will retry them.")
             finally:
                 if process.returncode is None:
-                    process.terminate()
-                    await process.wait()
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        await asyncio.wait_for(process.wait(), timeout=2)
+                    except ProcessLookupError:
+                        pass
+                    except TimeoutError:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        await process.wait()
         except OSError:
             log.exception("Could not run apartment synchronisation.")
         await asyncio.sleep(max(0, started + interval - asyncio.get_running_loop().time()))

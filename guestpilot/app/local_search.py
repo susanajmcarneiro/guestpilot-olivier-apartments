@@ -141,7 +141,7 @@ def search(query, location):
 
 
 def official_pages(urls):
-    """Fetch candidate pages. The model's suggested URL alone provides no evidence."""
+    """Fetch candidate pages. The model's candidate URL alone provides no evidence."""
     def read(url):
         import re
         if not isinstance(url, str) or not re.fullmatch(

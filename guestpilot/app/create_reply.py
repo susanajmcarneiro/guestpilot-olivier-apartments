@@ -19,7 +19,7 @@ from equipment import collect_appliance_context
 from apartment_import import find_apartment_facts
 from apartment_guides import find_passages
 from reply_generator import (
-    CodexUnavailable, DraftError, DraftTimeout, generate_reply_draft, research_places,
+    CodexUnavailable, ReplyError, ReplyTimeout, generate_reply, research_places,
     verify_reply_language,
 )
 
@@ -43,14 +43,14 @@ class Message(BaseModel):
     text: MessageText
 
 
-class DraftRequest(BaseModel):
+class ReplyRequest(BaseModel):
     conversation_id: Id
     reservation_id: Id
     messages: list[Message] = Field(min_length=1, max_length=30)
 
 
-class DraftResponse(BaseModel):
-    draft: str
+class ReplyResponse(BaseModel):
+    reply: str
     staff_note: str
 
 
@@ -59,7 +59,7 @@ def require_pms_token(
 ) -> None:
     token = os.getenv("APP_TOKEN")
     if not token:
-        raise HTTPException(503, "Set APP_TOKEN on the draft service.")
+        raise HTTPException(503, "Set APP_TOKEN on the reply service.")
     if credentials is None or not compare_digest(
         credentials.credentials.encode(), token.encode()
     ):
@@ -69,12 +69,12 @@ def require_pms_token(
         )
 
 
-def build_draft(
-    request: DraftRequest,
+def build_reply(
+    request: ReplyRequest,
     *,
     booking: tuple[dict, dict],
     photos_by_message: dict[int, Path] | None = None,
-) -> DraftResponse:
+) -> ReplyResponse:
     if request.messages[-1].sender != "guest":
         raise HTTPException(422, "The last message must be from a guest.")
 
@@ -103,9 +103,9 @@ def build_draft(
         if workbook_facts:
             context["workbook_facts"] = workbook_facts
         guides = [] if equipment else find_passages(reservation["apt_id"], request.messages[-1].text)
-    except DraftTimeout as exc:
+    except ReplyTimeout as exc:
         raise HTTPException(504, "Appliance lookup timed out.") from exc
-    except DraftError as exc:
+    except ReplyError as exc:
         raise HTTPException(503, str(exc)) from exc
     except sqlite3.Error as exc:
         raise HTTPException(503, "Apartment guides are unavailable.") from exc
@@ -116,18 +116,18 @@ def build_draft(
     try:
         guide_url = context["apartment"].pop("property_guide", "")
         context["offers_lookup_available"] = True
-        draft = generate_reply_draft(context, photo=photo)
+        reply = generate_reply(context, photo=photo)
         del context["offers_lookup_available"]
-        if draft.strip() == "LOOKUP_PROPERTY_GUIDE":
+        if reply.strip() == "LOOKUP_PROPERTY_GUIDE":
             offers = ""
             if isinstance(guide_url, str) and guide_url and official(guide_url):
                 offers = read_offers(guide_url)
             context["property_offers"] = {"text": offers[:60000], "url": guide_url} if offers else {}
             notes.append("Consultado o guia de ofertas do alojamento." if offers else
                          "Guia de ofertas indisponível.")
-            draft = generate_reply_draft(context, photo=photo)
-            if draft.strip().startswith("SEARCH_PLACES"):
-                query = draft.strip()[len("SEARCH_PLACES"):].strip(" :\n")
+            reply = generate_reply(context, photo=photo)
+            if reply.strip().startswith("SEARCH_PLACES"):
+                query = reply.strip()[len("SEARCH_PLACES"):].strip(" :\n")
                 # The export combines the public street address, private flat and postcode.
                 address = str(apartment.get("apt_address") or "")
                 if not address:
@@ -142,13 +142,13 @@ def build_draft(
                 places = []
                 search_note = "Sem pedido de pesquisa."
                 if not query:
-                    raise DraftError("Missing public search brief.")
+                    raise ReplyError("Missing public search brief.")
                 if query:
                     for broaden in (False, True):
                         try:
                             places = research_places(query, origin, local_time, broaden=broaden)
                             search_note = "Foram consultados resultados públicos, mas não foi possível validar uma opção." if broaden else "Sem resultado validado pelo Codex."
-                        except DraftError as exc:
+                        except ReplyError as exc:
                             detail = str(exc)
                             if isinstance(exc, CodexUnavailable):
                                 raise
@@ -164,14 +164,14 @@ def build_draft(
                     notes.append(search_note)
                 # End the lookup phase before requesting the final guest-facing text.
                 del context["property_offers"]
-                draft = generate_reply_draft(context, photo=photo)
-        verify_reply_language(context["messages"], draft)
+                reply = generate_reply(context, photo=photo)
+        verify_reply_language(context["messages"], reply)
     except CodexUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
-    except DraftTimeout as exc:
-        raise HTTPException(504, "Codex took too long to draft a reply.") from exc
-    except DraftError as exc:
-        raise HTTPException(502, "Codex could not draft a reply. Please try again.") from exc
+    except ReplyTimeout as exc:
+        raise HTTPException(504, "Codex took too long to generate a reply.") from exc
+    except ReplyError as exc:
+        raise HTTPException(502, "Codex could not generate a reply. Please try again.") from exc
     if not equipment and workbook_facts:
         notes.append("Foram consultados dados da folha de cálculo do apartamento.")
     if photo:
@@ -179,10 +179,10 @@ def build_draft(
         notes.append("A fotografia enviada pelo hóspede foi incluída na preparação da resposta.")
     if not notes:
         notes.append(f"Foram consultados os dados da reserva e do apartamento {reservation['apt_id']}.")
-    return DraftResponse(draft=draft, staff_note="\n".join(notes))
+    return ReplyResponse(reply=reply, staff_note="\n".join(notes))
 
 
-def prepare_photo(file, path: Path) -> None:
+def prepare_photo(file, output: BytesIO) -> None:
     from PIL import Image, ImageOps
 
     data = file.read(MAX_PHOTO_BYTES + 1)
@@ -195,6 +195,6 @@ def prepare_photo(file, path: Path) -> None:
             original.thumbnail((2400, 2400))
             image = ImageOps.exif_transpose(original).convert("RGB")
             image.info.clear()
-            image.save(path, quality=90)
+            image.save(output, format="JPEG", quality=90)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise HTTPException(422, "Choose a readable JPEG, PNG or WebP photo.") from exc

@@ -1,12 +1,12 @@
 name: GuestPilot
-version: "1.0.4"
+version: "1.0.5"
 slug: guestpilot
 description: FastAPI service for booking imports and AI-assisted guest replies
 arch:
   - aarch64
 startup: application
 boot: auto
-init: true
+init: false
 ports:
   8000/tcp: 8000
 ports_description:
