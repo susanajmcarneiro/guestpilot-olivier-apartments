@@ -1,0 +1,146 @@
+"""API for receiving apartment, reservation and conversation data, storing relevant information in a local database, and returning AI-generated replies."""
+import json
+import os
+from contextlib import asynccontextmanager
+from datetime import date, time
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, FiniteFloat, field_validator
+
+from app.reply_context import Id
+from app.reply_manager import AUTH, jobs_router, reply_jobs_lifespan
+from app.pms_database import database
+from app.pms_validation import ExportRoute, finite_json_number, reject_json_constant, require_iso_date, unique_json_object
+from app.pms_openapi import convert_openapi
+from apartment_sync import lifespan as drive_lifespan
+
+PUBLIC_URL = "https://olivierapts.tail217ce1.ts.net"
+
+
+@asynccontextmanager
+async def lifespan(application):
+    async with drive_lifespan(application), reply_jobs_lifespan(application):
+        yield
+
+
+app = FastAPI(title="GuestPilot", version="1.0.6", lifespan=lifespan,
+              redoc_url=None, swagger_ui_oauth2_redirect_url=None,
+              servers=[{"url": PUBLIC_URL}])
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request, exc):
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+        for error in exc.errors()
+    ]})
+
+
+@app.get("/openapi-3.0.json", include_in_schema=False)
+def openapi_30():
+    return convert_openapi(app.openapi(), PUBLIC_URL)
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"]
+
+
+@app.get("/health", operation_id="Health")
+def health() -> HealthResponse:
+    return HealthResponse(status="ok")
+
+
+app.state.enable_drive_sync = os.getenv("PMS_SYNC_GOOGLE_SHEET") == "1"
+app.include_router(jobs_router)
+
+
+router = APIRouter(prefix="/api/v1", dependencies=AUTH, route_class=ExportRoute)
+
+
+class LodgingUnit(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    PropertyCode: Id
+    CheckInHour: time
+    CheckOutHour: time
+    Parking_IsAvailableFrom: date | None
+    Parking_IsAvailableTo: date | None
+    Address: str
+    AddressApt: str
+    PostCode: str
+    BedroomsNr: str | None = None
+    LicenseNr: str | None = None
+    MinCheckOutHour: time | None = None
+    MaxCheckInHour: time | None = None
+    Parking_NeedsReservation: bool | None = None
+    Parking_DailyCost: FiniteFloat | None = None
+    MapLink: str | None = None
+    PropertyGuide: str | None = None
+
+    @field_validator("Parking_IsAvailableFrom", "Parking_IsAvailableTo", mode="before")
+    @classmethod
+    def validate_parking_date(cls, value):
+        return None if value is None else require_iso_date(value)
+
+    @field_validator("CheckInHour", "CheckOutHour", "MinCheckOutHour", "MaxCheckInHour", mode="before")
+    @classmethod
+    def validate_hour(cls, value):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("Use a time string.")
+        return value
+
+class ImportResponse(BaseModel):
+    processed: int
+
+
+@router.post(
+    "/SetLodgingUnits", operation_id="SetLodgingUnits",
+    description="Replace the entire PMS lodging-unit dataset. An empty snapshot clears it.",
+)
+def save_lodging_units(payload: list[LodgingUnit]) -> ImportResponse:
+    snapshot = {}
+    for unit in payload:
+        if unit.PropertyCode in snapshot:
+            raise HTTPException(422, "Identificador repetido no lote.")
+        try:
+            snapshot[unit.PropertyCode] = json.dumps(
+                unit.model_dump(mode="json", exclude_unset=True), allow_nan=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, "Os dados contêm um valor JSON inválido.") from exc
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        obsolete = {key for key, in db.execute("SELECT id FROM units")} - snapshot.keys()
+        db.executemany(
+            """INSERT INTO units(id, facts) VALUES (?, ?)
+               ON CONFLICT(id) DO UPDATE SET facts = excluded.facts""",
+            snapshot.items(),
+        )
+        db.executemany("DELETE FROM units WHERE id = ?", ((key,) for key in obsolete))
+    return ImportResponse(processed=len(snapshot))
+
+
+app.include_router(router)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pydantic import TypeAdapter
+
+    parser = argparse.ArgumentParser(description="Load the units from the export folder.")
+    parser.add_argument("folder", type=Path)
+    path = parser.parse_args().folder / "OlivierAptsLodingUnits.json"
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_json_object, parse_constant=reject_json_constant,
+                          parse_float=finite_json_number)
+    except UnicodeDecodeError:
+        data = json.loads(raw.decode("cp1252"), object_pairs_hook=unique_json_object,
+                          parse_constant=reject_json_constant,
+                          parse_float=finite_json_number)
+    print(path.name, save_lodging_units(TypeAdapter(list[LodgingUnit]).validate_python(data)).model_dump())

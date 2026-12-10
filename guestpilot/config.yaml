@@ -1,7 +1,7 @@
 name: GuestPilot
-version: "1.0.5"
+version: "1.0.6"
 slug: guestpilot
-description: FastAPI service for booking imports and AI-assisted guest replies
+description: FastAPI service for lodging-unit imports and AI-assisted guest replies
 arch:
   - aarch64
 startup: application

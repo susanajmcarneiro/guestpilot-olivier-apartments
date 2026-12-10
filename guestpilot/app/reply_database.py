@@ -5,7 +5,7 @@ from time import time
 
 from fastapi import HTTPException
 
-from app.pms_inbox import database, database_path
+from app.pms_database import database, database_path
 
 RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_ACTIVE_JOBS = 8

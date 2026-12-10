@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from http.client import HTTPException
 from ssl import SSLCertVerificationError, create_default_context
 from lxml import html, etree
-from apartment_import import PublicRedirect, check_url
+from apartment_spreadsheet import PublicRedirect, check_url
 
 
 def open_search(request):

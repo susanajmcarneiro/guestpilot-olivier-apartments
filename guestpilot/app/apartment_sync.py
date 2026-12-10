@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from apartment_import import DEFAULT_DB, SCHEMA, download_if_changed, fetch_sources, import_workbook
+from apartment_spreadsheet import DEFAULT_DB, SCHEMA, download_if_changed, fetch_sources, import_workbook
 
 DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

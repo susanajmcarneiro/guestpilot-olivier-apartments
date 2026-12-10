@@ -31,7 +31,6 @@ def configure(data=DATA, config=CONFIG):
         "PMS_INBOX_DB": str(data / "pms_inbox.sqlite3"),
         "PMS_INFO_DB": str(data / "apartment_info.sqlite3"),
         "PMS_GUIDES_DB": str(data / "apartment_guides.sqlite3"),
-        "PMS_LOCAL_DIRECTORY": str(config / "local_directory.json"),
         "APP_TOKEN": options.get("app_token") or "",
         "PMS_CALLBACK_URL": callback_url or "",
         "PMS_CALLBACK_TOKEN": callback_token or "",
@@ -56,7 +55,7 @@ def configure(data=DATA, config=CONFIG):
 def main():
     configure()
 
-    from app.integration_api import app
+    from app.pms_api import app
 
     uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
 

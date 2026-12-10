@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit
 
 from apartment_guides import find_passages
-from apartment_import import DEFAULT_DB, URL, download, public_appliance, words
+from apartment_spreadsheet import DEFAULT_DB, URL, download, public_appliance, words
 from reply_generator import ReplyError, run_codex
 
 #
@@ -185,7 +185,7 @@ def confirms_passage(source, quote):
 
 def search_manuals(payload, terms):
     """Retrieve actual manual text when Codex search does not supply usable evidence."""
-    from local_search import search
+    from recommendation_websearch import search
 
     model = payload["model"]
     codes = [part for part in re.findall(r"[a-z0-9]+", model.casefold())

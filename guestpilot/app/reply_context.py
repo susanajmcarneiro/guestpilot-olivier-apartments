@@ -14,9 +14,9 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints
 
-from property_guide import official, read_offers
-from equipment import collect_appliance_context
-from apartment_import import find_apartment_facts
+from recommendation_offers import official, read_offers
+from apartment_equipment import collect_appliance_context
+from apartment_spreadsheet import find_apartment_facts
 from apartment_guides import find_passages
 from reply_generator import (
     CodexUnavailable, ReplyError, ReplyTimeout, generate_reply, research_places,
@@ -36,6 +36,38 @@ APARTMENT_FIELDS = {
     "parking", "airco_instructions", "pets_allowed", "breakfast_info",
     "apt_amenities", "cot_availability", "restaurant_recommendation",
 }
+
+
+def reservation_reply_facts(reservation):
+    facts = {key: reservation[key] for key in RESERVATION_FIELDS if key in reservation}
+    extra = reservation.get("additional_information", {})
+    # Extensible storage does not grant permission to disclose arbitrary values.
+    for key in ("cot_requested", "parking_requested"):
+        if type(extra.get(key)) is bool:
+            facts[key] = extra[key]
+    return facts
+
+
+def apartment_reply_facts(apartment):
+    facts = {"timezone": "Europe/Lisbon"}
+    if "PropertyCode" not in apartment:
+        # Legacy snapshots already used the guest-facing field names.
+        facts.update({key: apartment[key] for key in APARTMENT_FIELDS
+                      if key != "timezone" and apartment.get(key) is not None})
+    else:
+        for source, target in (
+            ("CheckInHour", "checkin_from"), ("CheckOutHour", "checkout_by"),
+            ("PropertyGuide", "property_guide"), ("Parking_NeedsReservation", "parking_needs_reservation"),
+        ):
+            if apartment.get(source) is not None:
+                facts[target] = apartment[source]
+        address = ", ".join(apartment[key] for key in ("Address", "AddressApt", "PostCode") if apartment[key])
+        if address:
+            facts["apt_address"] = address
+    for key in ("has_elevator", "has_washing_machine", "pets_allowed", "cot_availability"):
+        if type(apartment.get(key)) is bool:
+            facts[key] = apartment[key]
+    return facts
 
 
 class Message(BaseModel):
@@ -73,7 +105,7 @@ def build_reply(
     request: ReplyRequest,
     *,
     booking: tuple[dict, dict],
-    photos_by_message: dict[int, Path] | None = None,
+    photos_by_message: dict[int, list[Path]] | None = None,
 ) -> ReplyResponse:
     if request.messages[-1].sender != "guest":
         raise HTTPException(422, "The last message must be from a guest.")
@@ -82,18 +114,21 @@ def build_reply(
     notes = []
     context = {
         "messages": [{"sender": msg.sender, "body": msg.text} for msg in request.messages],
-        "reservation": {key: value for key, value in reservation.items() if key in RESERVATION_FIELDS},
-        "apartment": {key: value for key, value in apartment.items() if key in APARTMENT_FIELDS},
+        "reservation": reservation_reply_facts(reservation),
+        "apartment": apartment_reply_facts(apartment),
         "local_time": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="minutes"),
     }
     photo = None
     if photos_by_message:
-        photo = tuple(photos_by_message.values())
-        for number, message_index in enumerate(photos_by_message, start=1):
+        ordered_photos = []
+        for message_index, paths in photos_by_message.items():
             message = context["messages"][message_index]
-            message["photo_number"] = number
+            first = len(ordered_photos) + 1
+            ordered_photos.extend(paths)
+            message["photo_numbers"] = list(range(first, len(ordered_photos) + 1))
             if message["body"] == PHOTO_PLACEHOLDER:
                 message["photo_only"] = True
+        photo = tuple(ordered_photos)
     try:
         equipment = collect_appliance_context(reservation["apt_id"], context["messages"], notes)
         if equipment:
@@ -129,7 +164,7 @@ def build_reply(
             if reply.strip().startswith("SEARCH_PLACES"):
                 query = reply.strip()[len("SEARCH_PLACES"):].strip(" :\n")
                 # The export combines the public street address, private flat and postcode.
-                address = str(apartment.get("apt_address") or "")
+                address = context["apartment"].get("apt_address", "")
                 if not address:
                     address = next((fact["value"] for fact in find_apartment_facts(reservation["apt_id"], "Morada",
                                    include_passages=False) if fact["field"].split()[0] == "Morada"), "")

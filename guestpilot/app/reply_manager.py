@@ -24,56 +24,66 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from app.create_reply import (
+from app.reply_context import (
     MAX_PHOTO_BYTES, PHOTO_PLACEHOLDER, ReplyRequest, Id, build_reply, prepare_photo, require_pms_token,
 )
-from app.pms_inbox import load_imported_booking
-from app.reply_store import ReplyStore
+from app.pms_database import load_lodging_unit, remove_booking_snapshot
+from app.pms_validation import ExportRoute, require_iso_date
+from app.reply_database import ReplyStore
 from reply_generator import reply_shutdown
 
-jobs_router = APIRouter()
+jobs_router = APIRouter(route_class=ExportRoute)
 
 logger = logging.getLogger(__name__)
 CALLBACK_RETRY_DELAYS = (1, 5, 15, 30)
 DISPATCH_INTERVAL = 0.2
 CLEANUP_INTERVAL = 60
 CALLBACK_WORKERS = 4
+MAX_PHOTOS = 30
 MAX_TOTAL_PHOTO_BYTES = 20 * 1024**2
 MAX_ENCODED_PHOTO_LENGTH = 4 * ((MAX_PHOTO_BYTES + 2) // 3)
 
 PMSId = Id | int
 
 
+def require_integer(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        raise ValueError("n_guests must be a positive integer.")
+    return value
+
+
+QueryDate = Annotated[date, BeforeValidator(require_iso_date)]
+Photo = Annotated[str, Field(
+    max_length=MAX_ENCODED_PHOTO_LENGTH, description="Standard base64 image data without a data URL prefix",
+)]
+
+
 class PMSMessage(BaseModel):
     message_id: PMSId
     sender: Literal["G", "H"]
     text: str | None = Field(default=None, max_length=4000)
-    photo_base64: str | None = Field(default=None, description="Standard base64 image data without a data URL prefix")
+    photo_base64: Photo | None = None
+    photos_base64: list[Photo] | None = Field(default=None, max_length=MAX_PHOTOS)
 
 
-class Booking(BaseModel):
+class Reservation(BaseModel):
+    conversation_id: Id
+    booking_id: Id
     apt_id: Id
     arrival: date
     departure: date
-    n_guests: int | None = Field(default=None, ge=1)
-    n_children: int | None = Field(default=None, ge=0)
-
-    @model_validator(mode="after")
-    def check_booking(self):
-        if self.departure <= self.arrival:
-            raise ValueError("departure must be after arrival")
-        if self.n_guests is not None and (self.n_children or 0) > self.n_guests:
-            raise ValueError("n_children cannot exceed n_guests")
-        return self
+    n_guests: int
+    n_children: int | None
+    additional_information: dict
 
 
 class PMSRequest(BaseModel):
-    conversation_id: PMSId
-    booking_id: PMSId
-    booking: Booking | None = None
+    model_config = ConfigDict(extra="allow")
+
+    n_children: int | None = Field(default=None, ge=0)
     messages: list[PMSMessage] = Field(alias="Messages", min_length=1, max_length=30)
 
     @model_validator(mode="after")
@@ -83,9 +93,6 @@ class PMSRequest(BaseModel):
         if len({str(message.message_id) for message in self.messages}) != len(self.messages):
             raise ValueError("Message identifiers must be unique in the thread")
         return self
-
-
-PMSPayload = PMSRequest | Annotated[list[PMSRequest], Field(min_length=1, max_length=1)]
 
 
 class ReplyMessage(BaseModel):
@@ -206,6 +213,7 @@ class ReplyJobs:
 
 @asynccontextmanager
 async def reply_jobs_lifespan(application):
+    remove_booking_snapshot()
     queue = application.state.reply_jobs = ReplyJobs()
     try:
         yield
@@ -253,10 +261,16 @@ def process_reply_job(queue, job_id, result_data, generation_input):
         request = ReplyRequest.model_validate(data["request"])
         with TemporaryDirectory(dir=queue.scratch) as directory:
             photos = {}
-            for index, encoded in data["photos"].items():
-                path = Path(directory) / f"photo-{index}.jpg"
-                path.write_bytes(base64.b64decode(encoded))
-                photos[int(index)] = path
+            for index, attachments in data["photos"].items():
+                # Earlier jobs stored one encoded image per message.
+                if isinstance(attachments, str):
+                    attachments = [attachments]
+                paths = []
+                for number, encoded in enumerate(attachments):
+                    path = Path(directory) / f"photo-{index}-{number}.jpg"
+                    path.write_bytes(base64.b64decode(encoded))
+                    paths.append(path)
+                photos[int(index)] = paths
             generated = build_reply(request, booking=tuple(data["booking"]), photos_by_message=photos)
         result.status = "completed"
         result.reply = ReplyMessage(text=generated.reply)
@@ -274,26 +288,27 @@ def process_reply_job(queue, job_id, result_data, generation_input):
 
 
 def prepare_inline_photos(attachments):
+    if sum(map(len, attachments.values())) > MAX_PHOTOS:
+        raise HTTPException(422, "Send at most 30 photos per reply request.")
     photos = {}
     total_bytes = 0
-    for index, value in attachments.items():
-        if len(value) > MAX_ENCODED_PHOTO_LENGTH:
-            raise HTTPException(413, "Each photo must be at most 10 MiB.")
-        try:
-            data = base64.b64decode(value, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise HTTPException(422, "photo_base64 must contain standard base64 image data.") from exc
-        total_bytes += len(data)
-        if total_bytes > MAX_TOTAL_PHOTO_BYTES:
-            raise HTTPException(413, "Photos must total at most 20 MiB per reply request.")
-        prepared = BytesIO()
-        prepare_photo(BytesIO(data), prepared)
-        photos[index] = base64.b64encode(prepared.getvalue()).decode("ascii")
+    for index, values in attachments.items():
+        photos[index] = []
+        for value in values:
+            try:
+                data = base64.b64decode(value, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(422, "Photos must contain standard base64 image data.") from exc
+            total_bytes += len(data)
+            if total_bytes > MAX_TOTAL_PHOTO_BYTES:
+                raise HTTPException(413, "Photos must total at most 20 MiB per reply request.")
+            prepared = BytesIO()
+            prepare_photo(BytesIO(data), prepared)
+            photos[index].append(base64.b64encode(prepared.getvalue()).decode("ascii"))
     return photos
 
 
-def enqueue_reply_job(queue, payload, fingerprint, inline_photos=None):
-    inline_photos = inline_photos or {}
+def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inline_photos):
     last_index = len(payload.messages) - 1
     latest = payload.messages[-1]
     if last_index not in inline_photos and not (latest.text or "").strip():
@@ -310,22 +325,18 @@ def enqueue_reply_job(queue, payload, fingerprint, inline_photos=None):
                 continue
             text = PHOTO_PLACEHOLDER
         messages.append({"sender": "guest" if message.sender == "G" else "staff", "text": text})
-    request = ReplyRequest(conversation_id=str(payload.conversation_id),
-                           reservation_id=str(payload.booking_id), messages=messages)
-    if payload.booking is None:
-        booking = load_imported_booking(payload.booking_id)
-    else:
-        reservation = payload.booking.model_dump(mode="json", exclude_none=True)
-        reservation["n_days"] = (payload.booking.departure - payload.booking.arrival).days
-        booking = (reservation, {"timezone": "Europe/Lisbon"})
-    result = JobResult(job_id=uuid4(), conversation_id=payload.conversation_id,
-                       booking_id=payload.booking_id,
+    request = ReplyRequest(conversation_id=reservation.conversation_id,
+                           reservation_id=reservation.booking_id, messages=messages)
+    facts = reservation.model_dump(mode="json", exclude_none=True)
+    facts["n_days"] = (reservation.departure - reservation.arrival).days
+    result = JobResult(job_id=uuid4(), conversation_id=reservation.conversation_id,
+                       booking_id=reservation.booking_id,
                        reply_to_message_id=payload.messages[-1].message_id)
     if queue.stop.is_set():
         raise HTTPException(503, "Reply worker is shutting down.")
-    data = {"request": request.model_dump(mode="json"), "booking": booking, "photos": photos_by_message}
+    data = {"request": request.model_dump(mode="json"), "booking": (facts, apartment), "photos": photos_by_message}
     row = queue.store.insert(str(result.job_id), fingerprint, result.model_dump_json(exclude_none=True),
-                             json.dumps(data, ensure_ascii=False), queue.callback is not None)
+                             json.dumps(data, ensure_ascii=True), queue.callback is not None)
     return load_result(row)
 
 
@@ -333,30 +344,59 @@ AUTH = [Depends(require_pms_token)]
 
 
 @jobs_router.post(
-    "/api/v1/Chatbot_CreateReply", status_code=202, response_model=JobResult,
+    "/api/v1/Chatbot_CreateReply", operation_id="Chatbot_CreateReply",
+    status_code=202, response_model=JobResult,
     response_model_exclude_none=True, dependencies=AUTH,
     description="Queue a reply from text, Base64 photos, or both. When a PMS callback is configured, "
                 "GuestPilot POSTs the completed or failed JobResult as JSON with a dedicated bearer token. "
                 "The receiver should deduplicate by job_id and return a 2xx after saving the result.",
 )
-def submit_reply(payload: PMSPayload, request: Request, response: Response):
+def submit_reply(
+    payload: PMSRequest,
+    request: Request,
+    response: Response,
+    conversation_id: Annotated[Id, Query()],
+    booking_id: Annotated[Id, Query()],
+    apt_id: Annotated[Id, Query()],
+    n_guests: Annotated[int, Field(ge=1), BeforeValidator(require_integer), Query()],
+    arrival: Annotated[QueryDate, Query()],
+    departure: Annotated[QueryDate, Query()],
+):
     response.headers["Cache-Control"] = "no-store"
-    if isinstance(payload, list):
-        payload = payload[0]
-    attachments = {
-        index: message.photo_base64 for index, message in enumerate(payload.messages)
-        if message.photo_base64 is not None
-    }
+    if any(len(request.query_params.getlist(key)) != 1 for key in
+           ("conversation_id", "booking_id", "apt_id", "n_guests", "arrival", "departure")):
+        raise HTTPException(422, "Each required query parameter must be supplied once.")
+    if departure <= arrival:
+        raise HTTPException(422, "departure must be after arrival")
+    if payload.n_children is not None and payload.n_children > n_guests:
+        raise HTTPException(422, "n_children cannot exceed n_guests")
+    reservation = Reservation(
+        conversation_id=conversation_id, booking_id=booking_id, apt_id=apt_id, n_guests=n_guests,
+        arrival=arrival, departure=departure, n_children=payload.n_children,
+        additional_information=payload.model_extra,
+    )
+    fingerprint = hashlib.sha256(json.dumps({
+        "reservation": reservation.model_dump(mode="json"),
+        "messages": [message.model_dump(mode="json") for message in payload.messages],
+    }, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
     queue = request.app.state.reply_jobs
-    fingerprint = hashlib.sha256(payload.model_dump_json(by_alias=True).encode()).hexdigest()
     existing = queue.store.get(fingerprint=fingerprint)
     if existing:
         return load_result(existing)
-    return enqueue_reply_job(queue, payload, fingerprint, prepare_inline_photos(attachments))
+
+    apartment = load_lodging_unit(apt_id)
+    attachments = {}
+    for index, message in enumerate(payload.messages):
+        values = [message.photo_base64] if message.photo_base64 is not None else []
+        values.extend(message.photos_base64 or [])
+        if values:
+            attachments[index] = values
+    return enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, prepare_inline_photos(attachments))
 
 
 @jobs_router.get(
-    "/api/v1/chatbot_GetReply/{job_id}", response_model=JobResult, response_model_exclude_none=True,
+    "/api/v1/chatbot_GetReply/{job_id}", operation_id="chatbot_GetReply",
+    response_model=JobResult, response_model_exclude_none=True,
     dependencies=AUTH, description="Retrieve job status or recover the result if a callback did not arrive.",
 )
 def read_reply_job(job_id: UUID, request: Request, response: Response):
