@@ -25,7 +25,10 @@ from uuid import UUID, uuid4
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema, model_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 from app.reply_context import (
     MAX_PHOTO_BYTES, PHOTO_PLACEHOLDER, ReplyRequest, Id, build_reply, prepare_photo, require_pms_token,
@@ -46,7 +49,10 @@ MAX_PHOTOS = 30
 MAX_TOTAL_PHOTO_BYTES = 20 * 1024**2
 MAX_ENCODED_PHOTO_LENGTH = 4 * ((MAX_PHOTO_BYTES + 2) // 3)
 
-PMSId = Id | int
+MessageId = Annotated[
+    Id | int, WithJsonSchema({"type": "string", "minLength": 1, "maxLength": 200}, mode="validation"),
+]
+ResultId = Annotated[Id | int, PlainSerializer(str, return_type=str, when_used="json")]
 
 
 def require_integer(value):
@@ -61,11 +67,11 @@ Photo = Annotated[str, Field(
 )]
 
 
-class PMSMessage(BaseModel):
-    message_id: PMSId
+class ConversationMessage(BaseModel):
+    message_id: MessageId
     sender: Literal["G", "H"]
     text: str | None = Field(default=None, max_length=4000)
-    photo_base64: Photo | None = None
+    photo_base64: SkipJsonSchema[Photo | None] = None
     photos_base64: list[Photo] | None = Field(default=None, max_length=MAX_PHOTOS)
 
 
@@ -80,11 +86,13 @@ class Reservation(BaseModel):
     additional_information: dict
 
 
-class PMSRequest(BaseModel):
-    model_config = ConfigDict(extra="allow")
+class CreateReplyRequest(BaseModel):
+    model_config = ConfigDict(extra="allow", json_schema_extra={
+        "examples": [{"Messages": [{"message_id": "M101", "sender": "G", "text": "What time is check-in?"}]}],
+    })
 
     n_children: int | None = Field(default=None, ge=0)
-    messages: list[PMSMessage] = Field(alias="Messages", min_length=1, max_length=30)
+    messages: list[ConversationMessage] = Field(alias="Messages", min_length=1, max_length=30)
 
     @model_validator(mode="after")
     def check_thread(self):
@@ -100,11 +108,11 @@ class ReplyMessage(BaseModel):
     text: str
 
 
-class JobResult(BaseModel):
-    job_id: UUID
-    conversation_id: PMSId
-    booking_id: PMSId
-    reply_to_message_id: PMSId
+class ReplyResult(BaseModel):
+    reply_id: UUID = Field(validation_alias=AliasChoices("reply_id", "job_id"))
+    conversation_id: ResultId
+    booking_id: ResultId
+    reply_to_message_id: ResultId
     status: Literal["queued", "running", "completed", "failed"] = "queued"
     reply: ReplyMessage | None = None
     staff_note: str | None = None
@@ -140,7 +148,7 @@ def callback_settings():
 
 def load_result(row):
     status, data = row
-    result = JobResult.model_validate_json(data)
+    result = ReplyResult.model_validate_json(data)
     result.status = status
     return result
 
@@ -230,10 +238,11 @@ def deliver_callback(queue, job_id, result, attempts):
     retry = False
     try:
         headers = {"Authorization": f"Bearer {callback.token}"}
+        body = ReplyResult.model_validate_json(result).model_dump(mode="json", exclude_none=True)
         with requests.Session() as session:
             # Keep ambient netrc credentials from replacing the callback bearer token.
             session.trust_env = False
-            with session.post(callback.url, json=json.loads(result), headers=headers,
+            with session.post(callback.url, json=body, headers=headers,
                               timeout=(5, 10), allow_redirects=False, stream=True) as response:
                 status = response.status_code
         if not 200 <= status < 300:
@@ -255,7 +264,7 @@ def process_reply_job(queue, job_id, result_data, generation_input):
     if queue.stop.is_set():
         return
     token = reply_shutdown.set(queue.stop)
-    result = JobResult.model_validate_json(result_data)
+    result = ReplyResult.model_validate_json(result_data)
     try:
         data = json.loads(generation_input)
         request = ReplyRequest.model_validate(data["request"])
@@ -329,13 +338,13 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
                            reservation_id=reservation.booking_id, messages=messages)
     facts = reservation.model_dump(mode="json", exclude_none=True)
     facts["n_days"] = (reservation.departure - reservation.arrival).days
-    result = JobResult(job_id=uuid4(), conversation_id=reservation.conversation_id,
+    result = ReplyResult(reply_id=uuid4(), conversation_id=reservation.conversation_id,
                        booking_id=reservation.booking_id,
                        reply_to_message_id=payload.messages[-1].message_id)
     if queue.stop.is_set():
         raise HTTPException(503, "Reply worker is shutting down.")
     data = {"request": request.model_dump(mode="json"), "booking": (facts, apartment), "photos": photos_by_message}
-    row = queue.store.insert(str(result.job_id), fingerprint, result.model_dump_json(exclude_none=True),
+    row = queue.store.insert(str(result.reply_id), fingerprint, result.model_dump_json(exclude_none=True),
                              json.dumps(data, ensure_ascii=True), queue.callback is not None)
     return load_result(row)
 
@@ -345,14 +354,13 @@ AUTH = [Depends(require_pms_token)]
 
 @jobs_router.post(
     "/api/v1/Chatbot_CreateReply", operation_id="Chatbot_CreateReply",
-    status_code=202, response_model=JobResult,
+    status_code=202, response_model=ReplyResult,
     response_model_exclude_none=True, dependencies=AUTH,
-    description="Queue a reply from text, Base64 photos, or both. When a PMS callback is configured, "
-                "GuestPilot POSTs the completed or failed JobResult as JSON with a dedicated bearer token. "
-                "The receiver should deduplicate by job_id and return a 2xx after saving the result.",
+    summary="Create a reply",
+    description="Send the conversation and get a reply ID. Check back for the reply or receive it by callback.",
 )
 def submit_reply(
-    payload: PMSRequest,
+    payload: CreateReplyRequest,
     request: Request,
     response: Response,
     conversation_id: Annotated[Id, Query()],
@@ -395,14 +403,15 @@ def submit_reply(
 
 
 @jobs_router.get(
-    "/api/v1/chatbot_GetReply/{job_id}", operation_id="chatbot_GetReply",
-    response_model=JobResult, response_model_exclude_none=True,
-    dependencies=AUTH, description="Retrieve job status or recover the result if a callback did not arrive.",
+    "/api/v1/chatbot_GetReply/{reply_id}", operation_id="chatbot_GetReply",
+    response_model=ReplyResult, response_model_exclude_none=True,
+    dependencies=AUTH, summary="Get a reply",
+    description="Check the reply status and read the reply when it is ready.",
 )
-def read_reply_job(job_id: UUID, request: Request, response: Response):
+def read_reply(reply_id: UUID, request: Request, response: Response):
     queue = request.app.state.reply_jobs
-    row = queue.store.get(job_id=str(job_id))
+    row = queue.store.get(job_id=str(reply_id))
     if row is None:
-        raise HTTPException(404, "Reply job not found or expired.")
+        raise HTTPException(404, "Reply not found or expired.")
     response.headers["Cache-Control"] = "no-store"
     return load_result(row)

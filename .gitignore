@@ -38,4 +38,5 @@ OlivierApts*.json
 *.db-*
 *.sqlite
 *.sqlite-*
-PMS_INTEGRATION.md
+/PMS_INTEGRATION.md
+/PMS_Integration.pdf

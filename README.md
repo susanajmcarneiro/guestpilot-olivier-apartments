@@ -10,9 +10,9 @@ GuestPilot is a FastAPI service. Once it’s running, open `/docs` for the API e
 
 The Home Assistant add-on configuration is in [guestpilot/config.yaml](guestpilot/config.yaml).
 
-Reply jobs and pending callback attempts are stored in the PMS inbox SQLite database. Identical validated requests reuse the same job during retention. Finished results expire after seven days, including any outstanding callback delivery. Callback receivers must deduplicate by `job_id` because an interrupted delivery can be retried after the receiver has saved it.
+Replies and callback attempts survive restarts. Identical requests reuse the same reply ID during retention. Finished results expire after seven days, including any outstanding callback delivery. Callback receivers must deduplicate by `job_id` because an interrupted delivery can be retried after the receiver has saved it.
 
-With the app dependencies installed, start the API locally from the repository root. Set `APP_TOKEN` to authenticate PMS requests and `PMS_INBOX_DB` to choose a local SQLite database.
+With the app dependencies installed, start the API locally from the repository root. Set `APP_TOKEN` to authenticate API requests and `PMS_INBOX_DB` to choose a local SQLite database.
 
 ```sh
 PYTHONPATH=guestpilot:guestpilot/app python -m uvicorn app.pms_api:app --no-access-log

@@ -6,7 +6,8 @@ from datetime import date, time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, FiniteFloat, field_validator
@@ -28,7 +29,7 @@ async def lifespan(application):
 
 
 app = FastAPI(title="GuestPilot", version="1.0.6", lifespan=lifespan,
-              redoc_url=None, swagger_ui_oauth2_redirect_url=None,
+              docs_url=None, redoc_url=None, swagger_ui_oauth2_redirect_url=None,
               servers=[{"url": PUBLIC_URL}])
 
 
@@ -40,6 +41,12 @@ async def validation_error(_request, exc):
     ]})
 
 
+@app.get("/docs", include_in_schema=False)
+def swagger(request: Request):
+    root_path = request.scope.get("root_path", "").rstrip("/")
+    return get_swagger_ui_html(openapi_url=f"{root_path}/openapi-3.0.json", title="GuestPilot API")
+
+
 @app.get("/openapi-3.0.json", include_in_schema=False)
 def openapi_30():
     return convert_openapi(app.openapi(), PUBLIC_URL)
@@ -49,7 +56,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
 
 
-@app.get("/health", operation_id="Health")
+@app.get("/health", operation_id="Health", summary="Check service health")
 def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
@@ -93,13 +100,15 @@ class LodgingUnit(BaseModel):
             raise ValueError("Use a time string.")
         return value
 
+
 class ImportResponse(BaseModel):
     processed: int
 
 
 @router.post(
     "/SetLodgingUnits", operation_id="SetLodgingUnits",
-    description="Replace the entire PMS lodging-unit dataset. An empty snapshot clears it.",
+    summary="Replace lodging units",
+    description="Send the full list of lodging units. Units left out are removed.",
 )
 def save_lodging_units(payload: list[LodgingUnit]) -> ImportResponse:
     snapshot = {}
