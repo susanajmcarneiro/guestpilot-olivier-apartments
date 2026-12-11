@@ -25,6 +25,7 @@ ENV PYTHONPATH=/opt/guestpilot:/opt/guestpilot/app \
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
+COPY config.yaml .
 COPY app/ ./app/
 EXPOSE 8000
 ENTRYPOINT ["/usr/bin/tini", "-e", "143", "--"]

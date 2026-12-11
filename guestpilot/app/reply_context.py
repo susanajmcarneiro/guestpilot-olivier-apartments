@@ -1,6 +1,6 @@
 """Shared authentication, photo preparation and reply generation for the PMS API."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 import os
 import re
@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 
 from recommendation_offers import official, read_offers
 from apartment_equipment import collect_appliance_context
@@ -27,7 +27,7 @@ bearer = HTTPBearer(auto_error=False)
 MAX_PHOTO_BYTES = 10 * 1024**2
 PHOTO_PLACEHOLDER = "[Image attached]"
 Id = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 # Only forward facts that can be shared with guests.
 RESERVATION_FIELDS = {"arrival", "departure", "n_days", "n_guests", "n_children"}
@@ -73,6 +73,7 @@ def apartment_reply_facts(apartment):
 class Message(BaseModel):
     sender: Literal["guest", "staff"]
     text: MessageText
+    sent_at: AwareDatetime | None = None
 
 
 class ReplyRequest(BaseModel):
@@ -112,11 +113,20 @@ def build_reply(
 
     reservation, apartment = booking
     notes = []
+    now = datetime.now(UTC)
+    lisbon = ZoneInfo("Europe/Lisbon")
+    messages = []
+    for msg in request.messages:
+        message = {"sender": msg.sender, "body": msg.text}
+        if msg.sent_at is not None:
+            message["sent_at"] = msg.sent_at.astimezone(lisbon).isoformat()
+            message["age_seconds"] = int((now - msg.sent_at).total_seconds())
+        messages.append(message)
     context = {
-        "messages": [{"sender": msg.sender, "body": msg.text} for msg in request.messages],
+        "messages": messages,
         "reservation": reservation_reply_facts(reservation),
         "apartment": apartment_reply_facts(apartment),
-        "local_time": datetime.now(ZoneInfo("Europe/Lisbon")).isoformat(timespec="minutes"),
+        "local_time": now.astimezone(lisbon).isoformat(timespec="seconds"),
     }
     photo = None
     if photos_by_message:

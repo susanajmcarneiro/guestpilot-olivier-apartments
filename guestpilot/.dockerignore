@@ -1,6 +1,7 @@
 **
 !Dockerfile
 !requirements.txt
+!config.yaml
 !app/
 !app/apartment_equipment.py
 !app/apartment_guides.py

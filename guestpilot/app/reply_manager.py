@@ -13,7 +13,7 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,7 +26,7 @@ from uuid import UUID, uuid4
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import (
-    AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema, model_validator,
+    AliasChoices, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema, field_validator, model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 
@@ -66,13 +66,37 @@ Photo = Annotated[str, Field(
     max_length=MAX_ENCODED_PHOTO_LENGTH, description="Standard base64 image data without a data URL prefix",
 )]
 
+SENT_AT_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+
 
 class ConversationMessage(BaseModel):
     message_id: MessageId
     sender: Literal["G", "H"]
-    text: str | None = Field(default=None, max_length=4000)
+    sent_at: AwareDatetime | None = Field(
+        default=None,
+        description="Message send time in ISO 8601. Include seconds and Z or a UTC offset such as +01:00.",
+        json_schema_extra={"pattern": SENT_AT_PATTERN, "examples": ["2027-01-02T14:30:00Z"]},
+    )
+    text: str | None = Field(default=None, description="Message text. No fixed character limit.")
     photo_base64: SkipJsonSchema[Photo | None] = None
     photos_base64: list[Photo] | None = Field(default=None, max_length=MAX_PHOTOS)
+
+    @field_validator("sent_at", mode="before")
+    @classmethod
+    def validate_timestamp(cls, value):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(SENT_AT_PATTERN, value)):
+            raise ValueError("Use a date and time with a UTC offset, such as 2027-01-02T14:30:00Z.")
+        return value
+
+    @field_validator("sent_at")
+    @classmethod
+    def normalize_timestamp(cls, value):
+        if value is None:
+            return None
+        try:
+            return value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("The timestamp is outside the supported date range.") from exc
 
 
 class Reservation(BaseModel):
@@ -88,16 +112,28 @@ class Reservation(BaseModel):
 
 class CreateReplyRequest(BaseModel):
     model_config = ConfigDict(extra="allow", json_schema_extra={
-        "examples": [{"Messages": [{"message_id": "M101", "sender": "G", "text": "What time is check-in?"}]}],
+        "examples": [{"Messages": [{"message_id": "M101", "sender": "G", "sent_at": "2027-01-02T14:30:00Z",
+                                   "text": "What time is check-in?"}]}],
     })
 
     n_children: int | None = Field(default=None, ge=0)
-    messages: list[ConversationMessage] = Field(alias="Messages", min_length=1, max_length=30)
+    messages: list[ConversationMessage] = Field(
+        alias="Messages", min_length=1, max_length=30,
+        description="Use unique message IDs. Timestamped messages are sorted oldest first. "
+                    "Messages without timestamps stay in place, and equal timestamps keep their submitted order. "
+                    "The last message after sorting must be from the guest and contain text or a photo.",
+    )
 
     @model_validator(mode="after")
     def check_thread(self):
+        # Keep undated messages in their submitted slots.
+        dated = sorted((message for message in self.messages if message.sent_at is not None),
+                       key=lambda message: message.sent_at)
+        dated_messages = iter(dated)
+        self.messages = [next(dated_messages) if message.sent_at is not None else message
+                         for message in self.messages]
         if self.messages[-1].sender != "G":
-            raise ValueError("The final message must be from the guest (G)")
+            raise ValueError("The latest message must be from the guest (G)")
         if len({str(message.message_id) for message in self.messages}) != len(self.messages):
             raise ValueError("Message identifiers must be unique in the thread")
         return self
@@ -333,7 +369,11 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
             if index not in inline_photos:
                 continue
             text = PHOTO_PLACEHOLDER
-        messages.append({"sender": "guest" if message.sender == "G" else "staff", "text": text})
+        messages.append({
+            "sender": "guest" if message.sender == "G" else "staff",
+            "text": text,
+            "sent_at": message.sent_at,
+        })
     request = ReplyRequest(conversation_id=reservation.conversation_id,
                            reservation_id=reservation.booking_id, messages=messages)
     facts = reservation.model_dump(mode="json", exclude_none=True)
@@ -385,7 +425,10 @@ def submit_reply(
     )
     fingerprint = hashlib.sha256(json.dumps({
         "reservation": reservation.model_dump(mode="json"),
-        "messages": [message.model_dump(mode="json") for message in payload.messages],
+        "messages": [
+            message.model_dump(mode="json", exclude={"sent_at"} if message.sent_at is None else None)
+            for message in payload.messages
+        ],
     }, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
     queue = request.app.state.reply_jobs
     existing = queue.store.get(fingerprint=fingerprint)

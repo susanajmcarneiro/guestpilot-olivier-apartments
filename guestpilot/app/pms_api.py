@@ -22,13 +22,23 @@ from apartment_sync import lifespan as drive_lifespan
 PUBLIC_URL = "https://olivierapts.tail217ce1.ts.net"
 
 
+def addon_version():
+    config = Path(__file__).resolve().parents[1] / "config.yaml"
+    for line in config.read_text(encoding="utf-8").splitlines():
+        if line.startswith("version:"):
+            version = line.removeprefix("version:").strip().strip('"\'')
+            if version:
+                return version
+    raise RuntimeError(f"Missing add-on version in {config}")
+
+
 @asynccontextmanager
 async def lifespan(application):
     async with drive_lifespan(application), reply_jobs_lifespan(application):
         yield
 
 
-app = FastAPI(title="GuestPilot", version="1.0.6", lifespan=lifespan,
+app = FastAPI(title="GuestPilot", version=addon_version(), lifespan=lifespan,
               docs_url=None, redoc_url=None, swagger_ui_oauth2_redirect_url=None,
               servers=[{"url": PUBLIC_URL}])
 
