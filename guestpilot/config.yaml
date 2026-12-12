@@ -1,5 +1,5 @@
 name: GuestPilot
-version: "1.0.8"
+version: "1.0.9"
 slug: guestpilot
 description: FastAPI service for lodging-unit imports and AI-assisted guest replies
 arch:
@@ -11,7 +11,7 @@ ports:
   8000/tcp: 8000
 ports_description:
   8000/tcp: GuestPilot HTTP API
-watchdog: "http://[HOST]:[PORT:8000]/health"
+watchdog: "http://[HOST]:[PORT:8000]/watchdog"
 map:
   - type: app_config
     read_only: false

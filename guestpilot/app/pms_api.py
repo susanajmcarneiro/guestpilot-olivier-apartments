@@ -2,20 +2,23 @@
 import json
 import os
 from contextlib import asynccontextmanager
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, FiniteFloat, field_validator
+from pydantic import BaseModel, ConfigDict, FiniteFloat, WithJsonSchema, field_validator
 
 from app.reply_context import Id
-from app.reply_manager import AUTH, jobs_router, reply_jobs_lifespan
+from app.reply_manager import AUTH, AUTH_HEADER, jobs_router, reply_jobs_lifespan
 from app.pms_database import database
-from app.pms_validation import ExportRoute, finite_json_number, reject_json_constant, require_iso_date, unique_json_object
+from app.pms_validation import (
+    ExportRoute, UTC_TIMESTAMP_SCHEMA, finite_json_number, reject_json_constant,
+    require_utc_timestamp, unique_json_object,
+)
 from app.pms_openapi import convert_openapi
 from apartment_sync import lifespan as drive_lifespan
 
@@ -66,7 +69,9 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
 
 
-@app.get("/health", operation_id="Health", summary="Check service health")
+@app.get("/watchdog", include_in_schema=False)
+@app.get("/health", operation_id="Health", summary="Check service health",
+         dependencies=AUTH, openapi_extra=AUTH_HEADER)
 def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
@@ -78,14 +83,17 @@ app.include_router(jobs_router)
 router = APIRouter(prefix="/api/v1", dependencies=AUTH, route_class=ExportRoute)
 
 
+ParkingDate = Annotated[datetime | date, WithJsonSchema(UTC_TIMESTAMP_SCHEMA)]
+
+
 class LodgingUnit(BaseModel):
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     PropertyCode: Id
     CheckInHour: time
     CheckOutHour: time
-    Parking_IsAvailableFrom: date | None
-    Parking_IsAvailableTo: date | None
+    Parking_IsAvailableFrom: ParkingDate | None
+    Parking_IsAvailableTo: ParkingDate | None
     Address: str
     AddressApt: str
     PostCode: str
@@ -101,7 +109,12 @@ class LodgingUnit(BaseModel):
     @field_validator("Parking_IsAvailableFrom", "Parking_IsAvailableTo", mode="before")
     @classmethod
     def validate_parking_date(cls, value):
-        return None if value is None else require_iso_date(value)
+        if value is None:
+            return None
+        if isinstance(value, str) and len(value) == 10:
+            # Preserve the date-only values in existing lodging-unit exports.
+            return date.fromisoformat(value)
+        return datetime.fromisoformat(require_utc_timestamp(value))
 
     @field_validator("CheckInHour", "CheckOutHour", "MinCheckOutHour", "MaxCheckInHour", mode="before")
     @classmethod
@@ -117,7 +130,7 @@ class ImportResponse(BaseModel):
 
 @router.post(
     "/SetLodgingUnits", operation_id="SetLodgingUnits",
-    summary="Replace lodging units",
+    summary="Replace lodging units", openapi_extra=AUTH_HEADER,
     description="Send the full list of lodging units. Units left out are removed.",
 )
 def save_lodging_units(payload: list[LodgingUnit]) -> ImportResponse:

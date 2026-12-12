@@ -13,7 +13,7 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, date
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,7 +34,7 @@ from app.reply_context import (
     MAX_PHOTO_BYTES, PHOTO_PLACEHOLDER, ReplyRequest, Id, build_reply, prepare_photo, require_pms_token,
 )
 from app.pms_database import load_lodging_unit, remove_booking_snapshot
-from app.pms_validation import ExportRoute, require_iso_date
+from app.pms_validation import ExportRoute, UTC_TIMESTAMP_SCHEMA, require_utc_timestamp
 from app.reply_database import ReplyStore
 from reply_generator import reply_shutdown
 
@@ -61,7 +61,7 @@ def require_integer(value):
     return value
 
 
-QueryDate = Annotated[date, BeforeValidator(require_iso_date)]
+QueryDate = Annotated[AwareDatetime, BeforeValidator(require_utc_timestamp), WithJsonSchema(UTC_TIMESTAMP_SCHEMA)]
 Photo = Annotated[str, Field(
     max_length=MAX_ENCODED_PHOTO_LENGTH, description="Standard base64 image data without a data URL prefix",
 )]
@@ -103,8 +103,8 @@ class Reservation(BaseModel):
     conversation_id: Id
     booking_id: Id
     apt_id: Id
-    arrival: date
-    departure: date
+    arrival: datetime
+    departure: datetime
     n_guests: int
     n_children: int | None
     additional_information: dict
@@ -377,7 +377,7 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
     request = ReplyRequest(conversation_id=reservation.conversation_id,
                            reservation_id=reservation.booking_id, messages=messages)
     facts = reservation.model_dump(mode="json", exclude_none=True)
-    facts["n_days"] = (reservation.departure - reservation.arrival).days
+    facts["n_days"] = (reservation.departure.date() - reservation.arrival.date()).days
     result = ReplyResult(reply_id=uuid4(), conversation_id=reservation.conversation_id,
                        booking_id=reservation.booking_id,
                        reply_to_message_id=payload.messages[-1].message_id)
@@ -390,12 +390,17 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
 
 
 AUTH = [Depends(require_pms_token)]
+AUTH_HEADER = {"parameters": [{
+    "name": "Authorization", "in": "header", "required": True,
+    "description": "Use Bearer followed by your API token.",
+    "schema": {"type": "string"},
+}]}
 
 
 @jobs_router.post(
     "/api/v1/Chatbot_CreateReply", operation_id="Chatbot_CreateReply",
     status_code=202, response_model=ReplyResult,
-    response_model_exclude_none=True, dependencies=AUTH,
+    response_model_exclude_none=True, dependencies=AUTH, openapi_extra=AUTH_HEADER,
     summary="Create a reply",
     description="Send the conversation and get a reply ID. Check back for the reply or receive it by callback.",
 )
@@ -448,7 +453,7 @@ def submit_reply(
 @jobs_router.get(
     "/api/v1/chatbot_GetReply/{reply_id}", operation_id="chatbot_GetReply",
     response_model=ReplyResult, response_model_exclude_none=True,
-    dependencies=AUTH, summary="Get a reply",
+    dependencies=AUTH, openapi_extra=AUTH_HEADER, summary="Get a reply",
     description="Check the reply status and read the reply when it is ready.",
 )
 def read_reply(reply_id: UUID, request: Request, response: Response):

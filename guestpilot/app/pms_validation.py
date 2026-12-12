@@ -8,9 +8,17 @@ from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
 
-def require_iso_date(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        raise ValueError("Use a date in YYYY-MM-DD format.")
+UTC_TIMESTAMP_SCHEMA = {
+    "type": "string",
+    "format": "date-time",
+    "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$",
+    "example": "2014-01-01T00:00:00Z",
+}
+
+
+def require_utc_timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(UTC_TIMESTAMP_SCHEMA["pattern"], value):
+        raise ValueError("Use a UTC timestamp such as 2014-01-01T00:00:00Z.")
     return value
 
 
