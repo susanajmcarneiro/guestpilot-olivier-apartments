@@ -1,11 +1,19 @@
 """Decode PMS JSON without silently accepting duplicate keys or non-JSON numbers."""
 
 import json
+import os
 import re
 from math import isfinite
 
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
+
+from app.reply_context import bearer, require_pms_token
+
+
+# Allow room for 20 MiB of decoded photos, Base64 overhead, and conversation text.
+BODY_LIMITS = {"Chatbot_CreateReply": 32 * 1024**2, "SetLodgingUnits": 8 * 1024**2}
+BODY_TOO_LARGE = "Request body exceeds the allowed size."
 
 
 UTC_TIMESTAMP_SCHEMA = {
@@ -14,6 +22,15 @@ UTC_TIMESTAMP_SCHEMA = {
     "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$",
     "example": "2014-01-01T00:00:00Z",
 }
+
+
+def configured_reply_body_limit():
+    setting = os.getenv("GUESTPILOT_REPLY_BODY_MIB")
+    if setting is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", setting):
+        raise ValueError("GUESTPILOT_REPLY_BODY_MIB must be a positive integer in MiB.")
+    return int(setting) * 1024**2
 
 
 def require_utc_timestamp(value):
@@ -62,7 +79,39 @@ class ExportRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def read_export(request):
-            return await handler(ExportRequest(request.scope, request.receive))
+            limit = BODY_LIMITS.get(self.operation_id)
+            if self.operation_id == "Chatbot_CreateReply":
+                override = getattr(request.app.state, "reply_body_limit", None)
+                if override is not None:
+                    limit = override
+            if limit is None:
+                return await handler(ExportRequest(request.scope, request.receive))
+
+            # FastAPI reads the body before resolving route dependencies.
+            require_pms_token(await bearer(request))
+            declared_size = request.headers.get("content-length")
+            if declared_size is not None:
+                try:
+                    declared_size = int(declared_size)
+                except ValueError as exc:
+                    raise HTTPException(400, "Invalid Content-Length.") from exc
+                if declared_size < 0:
+                    raise HTTPException(400, "Invalid Content-Length.")
+                if declared_size > limit:
+                    raise HTTPException(413, BODY_TOO_LARGE)
+
+            received = 0
+
+            async def receive_with_limit():
+                nonlocal received
+                message = await request.receive()
+                if message["type"] == "http.request":
+                    received += len(message.get("body", b""))
+                    if received > limit:
+                        raise HTTPException(413, BODY_TOO_LARGE)
+                return message
+
+            return await handler(ExportRequest(request.scope, receive_with_limit))
 
         return read_export
 

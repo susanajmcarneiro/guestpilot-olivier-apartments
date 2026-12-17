@@ -33,6 +33,7 @@ from pydantic.json_schema import SkipJsonSchema
 from app.reply_context import (
     MAX_PHOTO_BYTES, PHOTO_PLACEHOLDER, ReplyRequest, Id, build_reply, prepare_photo, require_pms_token,
 )
+from app.operations import ERROR_DETAILS, prune_events, record_event
 from app.pms_database import load_lodging_unit, remove_booking_snapshot
 from app.pms_validation import ExportRoute, UTC_TIMESTAMP_SCHEMA, require_utc_timestamp
 from app.reply_database import ReplyStore
@@ -118,7 +119,7 @@ class CreateReplyRequest(BaseModel):
 
     n_children: int | None = Field(default=None, ge=0)
     messages: list[ConversationMessage] = Field(
-        alias="Messages", min_length=1, max_length=30,
+        alias="Messages", min_length=1,
         description="Use unique message IDs. Timestamped messages are sorted oldest first. "
                     "Messages without timestamps stay in place, and equal timestamps keep their submitted order. "
                     "The last message after sorting must be from the guest and contain text or a photo.",
@@ -230,6 +231,7 @@ class ReplyJobs:
             while not self.stop.is_set():
                 if monotonic() >= cleanup_at:
                     self.store.cleanup()
+                    prune_events()
                     cleanup_at = monotonic() + CLEANUP_INTERVAL
                 if generation_task is not None and generation_task.done():
                     generation_task.result()
@@ -272,6 +274,8 @@ def deliver_callback(queue, job_id, result, attempts):
     callback = queue.callback
     attempt = attempts + 1
     retry = False
+    status = None
+    detail = f"Tentativa {attempt}"
     try:
         headers = {"Authorization": f"Bearer {callback.token}"}
         body = ReplyResult.model_validate_json(result).model_dump(mode="json", exclude_none=True)
@@ -285,15 +289,21 @@ def deliver_callback(queue, job_id, result, attempts):
             logger.warning("PMS callback for job %s returned HTTP %s on attempt %s.", job_id, status, attempt)
             retry = status in (408, 429) or 500 <= status < 600
     except requests.RequestException as exc:
+        detail += f" · {type(exc).__name__}"
         logger.warning("PMS callback for job %s raised %s on attempt %s.", job_id, type(exc).__name__, attempt)
         retry = not isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.InvalidHeader))
     except Exception as exc:
+        detail += f" · {type(exc).__name__}"
         logger.error("PMS callback for job %s raised %s.", job_id, type(exc).__name__)
 
     delay = CALLBACK_RETRY_DELAYS[attempts] if retry and attempts < len(CALLBACK_RETRY_DELAYS) else None
     if retry and delay is None:
         logger.error("PMS callback for job %s exhausted its retries.", job_id)
     queue.store.finish_callback_attempt(job_id, attempt, delay)
+    if delay is not None:
+        detail += f" · nova tentativa em {delay} s"
+    record_event("Callback", "Entrega de resposta", status, status is None or not 200 <= status < 300,
+                 detail, job_id)
 
 
 def process_reply_job(queue, job_id, result_data, generation_input):
@@ -301,6 +311,7 @@ def process_reply_job(queue, job_id, result_data, generation_input):
         return
     token = reply_shutdown.set(queue.stop)
     result = ReplyResult.model_validate_json(result_data)
+    detail = ""
     try:
         data = json.loads(generation_input)
         request = ReplyRequest.model_validate(data["request"])
@@ -325,11 +336,14 @@ def process_reply_job(queue, job_id, result_data, generation_input):
             return  # Keep the input so the next dispatcher can recover the job.
         if not isinstance(exc, HTTPException):
             logger.error("Reply job %s raised %s", job_id, type(exc).__name__)
+        detail = (ERROR_DETAILS.get(exc.detail, "Falha ao gerar a resposta")
+                  if isinstance(exc, HTTPException) and isinstance(exc.detail, str) else type(exc).__name__)
         result.status = "failed"
         result.error_code = exc.status_code if isinstance(exc, HTTPException) else 500
     finally:
         reply_shutdown.reset(token)
     queue.store.finish_generation(job_id, result.status, result.model_dump_json(exclude_none=True))
+    record_event("Resposta", "Geração", result.error_code, result.status == "failed", detail, job_id)
 
 
 def prepare_inline_photos(attachments):
@@ -384,8 +398,19 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
     if queue.stop.is_set():
         raise HTTPException(503, "Reply worker is shutting down.")
     data = {"request": request.model_dump(mode="json"), "booking": (facts, apartment), "photos": photos_by_message}
+    conversation = [
+        {
+            "message_id": str(message.message_id),
+            "sender": message.sender,
+            "sent_at": message.sent_at.isoformat() if message.sent_at is not None else None,
+            "text": message.text,
+            "photo_count": len(inline_photos.get(index, ())),
+        }
+        for index, message in enumerate(payload.messages)
+    ]
     row = queue.store.insert(str(result.reply_id), fingerprint, result.model_dump_json(exclude_none=True),
-                             json.dumps(data, ensure_ascii=True), queue.callback is not None)
+                             json.dumps(data, ensure_ascii=True), queue.callback is not None,
+                             conversation=json.dumps(conversation, ensure_ascii=True))
     return load_result(row)
 
 
@@ -428,17 +453,25 @@ def submit_reply(
         arrival=arrival, departure=departure, n_children=payload.n_children,
         additional_information=payload.model_extra,
     )
-    fingerprint = hashlib.sha256(json.dumps({
+    # Keep the existing deduplication format without serializing the entire
+    # text and Base64 payload into another large string at once.
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True)
+    for chunk in encoder.iterencode({
         "reservation": reservation.model_dump(mode="json"),
         "messages": [
             message.model_dump(mode="json", exclude={"sent_at"} if message.sent_at is None else None)
             for message in payload.messages
         ],
-    }, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+    }):
+        digest.update(chunk.encode())
+    fingerprint = digest.hexdigest()
     queue = request.app.state.reply_jobs
     existing = queue.store.get(fingerprint=fingerprint)
     if existing:
-        return load_result(existing)
+        result = load_result(existing)
+        request.state.operation_reply_id = str(result.reply_id)
+        return result
 
     apartment = load_lodging_unit(apt_id)
     attachments = {}
@@ -447,7 +480,9 @@ def submit_reply(
         values.extend(message.photos_base64 or [])
         if values:
             attachments[index] = values
-    return enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, prepare_inline_photos(attachments))
+    result = enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, prepare_inline_photos(attachments))
+    request.state.operation_reply_id = str(result.reply_id)
+    return result
 
 
 @jobs_router.get(
@@ -461,5 +496,6 @@ def read_reply(reply_id: UUID, request: Request, response: Response):
     row = queue.store.get(job_id=str(reply_id))
     if row is None:
         raise HTTPException(404, "Reply not found or expired.")
+    request.state.operation_reply_id = str(reply_id)
     response.headers["Cache-Control"] = "no-store"
     return load_result(row)

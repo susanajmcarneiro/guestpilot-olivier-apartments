@@ -1,5 +1,5 @@
 name: GuestPilot
-version: "1.0.9"
+version: "1.0.10"
 slug: guestpilot
 description: FastAPI service for lodging-unit imports and AI-assisted guest replies
 arch:
@@ -17,6 +17,8 @@ map:
     read_only: false
 options:
   app_token: ""
+  dashboard_token: ""
+  reply_body_limit_mib: 32
   pms_callback_url: ""
   pms_callback_token: ""
   google_sheet_id: ""
@@ -26,6 +28,8 @@ options:
   vision_model: "qwen3-vl:4b"
 schema:
   app_token: password
+  dashboard_token: password?
+  reply_body_limit_mib: int(1,)?
   pms_callback_url: str?
   pms_callback_token: password?
   google_sheet_id: str?

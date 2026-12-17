@@ -79,7 +79,7 @@ class Message(BaseModel):
 class ReplyRequest(BaseModel):
     conversation_id: Id
     reservation_id: Id
-    messages: list[Message] = Field(min_length=1, max_length=30)
+    messages: list[Message] = Field(min_length=1)
 
 
 class ReplyResponse(BaseModel):
@@ -210,7 +210,8 @@ def build_reply(
                 # End the lookup phase before requesting the final guest-facing text.
                 del context["property_offers"]
                 reply = generate_reply(context, photo=photo)
-        verify_reply_language(context["messages"], reply)
+        tasks = verify_reply_language(context["messages"], reply,
+                                      reservation=context["reservation"], local_time=context["local_time"])
     except CodexUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except ReplyTimeout as exc:
@@ -224,6 +225,8 @@ def build_reply(
         notes.append("A fotografia enviada pelo hóspede foi incluída na preparação da resposta.")
     if not notes:
         notes.append(f"Foram consultados os dados da reserva e do apartamento {reservation['apt_id']}.")
+    if tasks:
+        notes.extend(["Tarefas sugeridas", *(f"• {task}" for task in tasks)])
     return ReplyResponse(reply=reply, staff_note="\n".join(notes))
 
 

@@ -7,20 +7,23 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
-from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, FiniteFloat, WithJsonSchema, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.reply_context import Id
-from app.reply_manager import AUTH, AUTH_HEADER, jobs_router, reply_jobs_lifespan
+from apartment_sync import lifespan as drive_lifespan
+from app import operations
 from app.pms_database import database
+from app.pms_openapi import convert_openapi
 from app.pms_validation import (
-    ExportRoute, UTC_TIMESTAMP_SCHEMA, finite_json_number, reject_json_constant,
+    ExportRoute, UTC_TIMESTAMP_SCHEMA, configured_reply_body_limit, finite_json_number, reject_json_constant,
     require_utc_timestamp, unique_json_object,
 )
-from app.pms_openapi import convert_openapi
-from apartment_sync import lifespan as drive_lifespan
+from app.reply_context import Id
+from app.reply_manager import AUTH, AUTH_HEADER, jobs_router, reply_jobs_lifespan
 
 PUBLIC_URL = "https://olivierapts.tail217ce1.ts.net"
 
@@ -37,6 +40,7 @@ def addon_version():
 
 @asynccontextmanager
 async def lifespan(application):
+    application.state.reply_body_limit = configured_reply_body_limit()
     async with drive_lifespan(application), reply_jobs_lifespan(application):
         yield
 
@@ -46,8 +50,20 @@ app = FastAPI(title="GuestPilot", version=addon_version(), lifespan=lifespan,
               servers=[{"url": PUBLIC_URL}])
 
 
+app.middleware("http")(operations.record_api)
+app.include_router(operations.router)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request, exc):
+    if isinstance(exc.detail, str):
+        request.state.operation_detail = operations.ERROR_DETAILS.get(exc.detail, "")
+    return await http_exception_handler(request, exc)
+
+
 @app.exception_handler(RequestValidationError)
-async def validation_error(_request, exc):
+async def validation_error(request, exc):
+    request.state.operation_detail = operations.validation_detail(exc.errors())
     return JSONResponse(status_code=422, content={"detail": [
         {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
         for error in exc.errors()

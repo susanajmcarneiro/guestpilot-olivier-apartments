@@ -1,7 +1,7 @@
 """Read public search results and their source pages for a local question."""
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, urljoin, urlsplit, parse_qs
-from urllib.request import build_opener, Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException
@@ -18,12 +18,13 @@ def open_search(request):
         pass
     else:
         context.load_verify_locations(certifi.where())
-    return urlopen(request, timeout=15, context=context)
+    check_url(request.full_url)
+    return build_opener(ProxyHandler({}), PublicRedirect(), HTTPSHandler(context=context)).open(request, timeout=15)
 
 
 def fetch(url):
     check_url(url)
-    with build_opener(PublicRedirect()).open(Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+    with build_opener(ProxyHandler({}), PublicRedirect()).open(Request(url, headers={"User-Agent": "Mozilla/5.0"}),
                                              timeout=10) as response:
         if response.headers.get_content_type() not in {"text/html", "application/xhtml+xml", "application/pdf"}:
             raise ValueError("Expected HTML")

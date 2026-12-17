@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urldefrag
 from urllib.error import HTTPError
 from ssl import create_default_context
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 DEFAULT_DB = Path(__file__).with_name("apartment_info.sqlite3")
 SCHEMA = """
@@ -159,10 +159,11 @@ def workbook_links(db):
 
 def check_url(url):
     address = urlsplit(url)
-    if address.scheme not in {"http", "https"} or not address.hostname or address.username:
+    if address.scheme not in {"http", "https"} or not address.hostname or address.username is not None:
         raise ValueError("Expected a public HTTP(S) URL")
-    addresses = socket.getaddrinfo(address.hostname, address.port or 443)
-    if any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
+    port = address.port if address.port is not None else (443 if address.scheme == "https" else 80)
+    addresses = socket.getaddrinfo(address.hostname, port, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
         raise ValueError("Skipped non-public address")
 
 
@@ -192,7 +193,7 @@ def download_if_changed(url, etag, last_modified):
     else:
         tls.load_verify_locations(certifi.where())
     try:
-        with build_opener(PublicRedirect(), HTTPSHandler(context=tls)).open(Request(url, headers=headers), timeout=15) as response:
+        with build_opener(ProxyHandler({}), PublicRedirect(), HTTPSHandler(context=tls)).open(Request(url, headers=headers), timeout=15) as response:
             body = response.read(64 * 1024**2 + 1)
             if len(body) > 64 * 1024**2:
                 raise ValueError("Source exceeds 64 MiB")

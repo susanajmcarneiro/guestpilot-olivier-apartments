@@ -12,10 +12,15 @@ CONFIG = Path("/config")
 
 
 def configure(data=DATA, config=CONFIG):
+    os.umask(0o077)
     options_file = data / "options.json"
     options = json.loads(options_file.read_text()) if options_file.exists() else {}
     codex_home = config / "codex"
     codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    codex_home.chmod(0o700)
+    for path in (codex_home / "auth.json", config / "google-service-account.json"):
+        if path.is_file():
+            path.chmod(0o600)
 
     callback_url = options.get("pms_callback_url")
     callback_token = options.get("pms_callback_token")
@@ -31,10 +36,13 @@ def configure(data=DATA, config=CONFIG):
         "PMS_INBOX_DB": str(data / "pms_inbox.sqlite3"),
         "PMS_INFO_DB": str(data / "apartment_info.sqlite3"),
         "PMS_GUIDES_DB": str(data / "apartment_guides.sqlite3"),
+        "GUESTPILOT_DASHBOARD_TOKEN": options.get("dashboard_token") or "",
         "APP_TOKEN": options.get("app_token") or "",
         "PMS_CALLBACK_URL": callback_url or "",
         "PMS_CALLBACK_TOKEN": callback_token or "",
     })
+    if "reply_body_limit_mib" in options:
+        os.environ["GUESTPILOT_REPLY_BODY_MIB"] = str(options["reply_body_limit_mib"])
     for name, option in {
         "PMS_OLLAMA_URL": "ollama_url",
         "APARTMENT_VISION_MODEL": "vision_model",
