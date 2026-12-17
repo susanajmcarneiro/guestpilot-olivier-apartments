@@ -1,4 +1,5 @@
 certifi==2026.11.20
+cryptography==51.0.1
 fastapi==0.165.0
 google-auth==2.63.1
 lxml==6.1.3

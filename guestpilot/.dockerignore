@@ -8,6 +8,7 @@
 !app/apartment_spreadsheet.py
 !app/apartment_sync.py
 !app/ha_start.py
+!app/dashboard_assets.py
 !app/operations.py
 !app/operations.html
 !app/pms_api.py

@@ -37,6 +37,7 @@ def configure(data=DATA, config=CONFIG):
         "PMS_INFO_DB": str(data / "apartment_info.sqlite3"),
         "PMS_GUIDES_DB": str(data / "apartment_guides.sqlite3"),
         "GUESTPILOT_DASHBOARD_TOKEN": options.get("dashboard_token") or "",
+        "GUESTPILOT_DASHBOARD_PUBLIC_KEY": options.get("dashboard_public_key") or "",
         "APP_TOKEN": options.get("app_token") or "",
         "PMS_CALLBACK_URL": callback_url or "",
         "PMS_CALLBACK_TOKEN": callback_token or "",

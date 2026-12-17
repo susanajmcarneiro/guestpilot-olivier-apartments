@@ -8,6 +8,7 @@ from math import isfinite
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
+from app.operations import clean_label, request_labels
 from app.reply_context import bearer, require_pms_token
 
 
@@ -87,6 +88,12 @@ def finite_json_number(value):
 
 class ExportRequest(Request):
     async def json(self):
+        value = await self.decode_body()
+        if hasattr(self.state, "reply_labels"):
+            self.state.reply_labels.update(request_labels(value))
+        return value
+
+    async def decode_body(self):
         raw = await self.body()
         try:
             return json.loads(raw, object_pairs_hook=unique_json_object, parse_constant=reject_json_constant,
@@ -115,6 +122,12 @@ class ExportRoute(APIRoute):
 
             # FastAPI reads the body before resolving route dependencies.
             require_pms_token(await bearer(request))
+            if self.operation_id == "Chatbot_CreateReply":
+                request.state.reply_labels = {
+                    key: value for key in ("apt_id", "conversation_id")
+                    if len(request.query_params.getlist(key)) == 1
+                    and (value := clean_label(request.query_params.get(key)))
+                }
             declared_size = request.headers.get("content-length")
             if declared_size is not None:
                 try:

@@ -86,6 +86,10 @@ Na configuração do add-on, define `dashboard_token` com um segredo exclusivo d
 
 Em **Conversas e respostas**, abre uma conversa para veres as mensagens do hóspede e do anfitrião, a resposta gerada e as notas da equipa. O painel indica o número de fotos enviadas. Os ficheiros das fotos seguem o ciclo de processamento da resposta. O texto fica disponível para novos pedidos e expira juntamente com o resultado ao fim de sete dias após a conclusão.
 
-Escolhe as últimas 24 horas ou os últimos 7 dias e usa **Só falhas** para ver respostas que falharam na geração ou na entrega. **Entregues** conta as respostas cuja entrega por callback foi confirmada. Abre **Diagnóstico técnico** para consultar os eventos e os detalhes dos erros 422. O ID de resposta permite seguir o pedido, a geração e o callback. Os registos de diagnóstico guardam estados HTTP e detalhes técnicos. A limpeza automática elimina entradas com mais de sete dias e o histórico guarda até 10 000 eventos.
+Escolhe as últimas 24 horas ou os últimos 7 dias. Clica em **Falhas** para ver os pedidos rejeitados, as falhas de geração e as falhas finais de envio. Cada tentativa de envio fica no **Diagnóstico técnico**, sem aumentar o total se o envio acabar por ter sucesso. **Enviadas ao OutSystems** indica confirmação por callback. O envio ao hóspede é uma etapa separada.
+
+Os novos pedidos mostram o código do apartamento e os nomes fornecidos explicitamente. Para pedidos rejeitados após autenticação, o painel guarda apenas identificadores e nomes disponíveis, a hora e o motivo técnico. O histórico de diagnóstico guarda até 10 000 eventos durante um máximo de sete dias.
+
+Consulta o [guia de atualização do painel no Mac](DASHBOARD.md) para publicar uma interface assinada sem reconstruir a imagem.
 
 As notas da equipa podem incluir sugestões de tarefas. A confirmação, atribuição e execução cabem à equipa.

@@ -7,7 +7,6 @@ import re
 import sqlite3
 from contextlib import closing, contextmanager
 from html.parser import HTMLParser
-from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import time
 from typing import Annotated, Literal
@@ -18,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
+from app.dashboard_assets import dashboard_html
 from app.pms_database import database_path, restrict_database_file
 from app.reply_database import RETENTION_SECONDS
 
@@ -110,16 +110,78 @@ def validation_detail(errors):
     return " · ".join(issues)
 
 
+def clean_label(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if 0 < len(value) <= 200 and value.isprintable():
+            return value
+    return None
+
+
+def first_label(source, *keys):
+    if isinstance(source, dict):
+        for key in keys:
+            if value := clean_label(source.get(key)):
+                return value
+    return None
+
+
+def request_labels(body):
+    """Only explicit labels. Never parse names out of free text or save arbitrary extras."""
+    if not isinstance(body, dict):
+        return {}
+    result = {}
+    for source in (body, body.get("reservation"), body.get("Reservation"),
+                   body.get("conversation"), body.get("Conversation")):
+        if not isinstance(source, dict):
+            continue
+        guest = (first_label(source, "guest_name", "GuestName", "guestName", "guest_full_name", "GuestFullName")
+                 or first_label(source.get("guest"), "name", "full_name", "Name")
+                 or first_label(source.get("Guest"), "Name", "FullName", "name"))
+        if not guest:
+            first = first_label(source, "guest_first_name", "GuestFirstName", "guestFirstName")
+            last = first_label(source, "guest_last_name", "GuestLastName", "guestLastName")
+            guest = clean_label(" ".join(filter(None, (first, last))))
+        if guest:
+            result.setdefault("guest_name", guest)
+        if apartment := apartment_label(source):
+            result.setdefault("apartment_name", apartment)
+    messages = body.get("Messages")
+    if "guest_name" not in result and isinstance(messages, list):
+        # A thread can contain several guests. Only show an unambiguous explicit label.
+        names = set()
+        for message in messages:
+            if isinstance(message, dict) and message.get("sender") == "G":
+                if name := first_label(message, "guest_name", "GuestName", "sender_name", "SenderName"):
+                    names.add(name)
+                    if len(names) > 1:
+                        break
+        if len(names) == 1:
+            result["guest_name"] = names.pop()
+    return result
+
+
+def apartment_label(source):
+    return first_label(source, "apartment_name", "ApartmentName", "apartmentName", "apt_name", "AptName",
+                       "property_name", "PropertyName", "propertyName", "LodgingUnitName", "NameApt")
+
+
+
 @contextmanager
 def connection():
     path = database_path().with_name("guestpilot_operations.sqlite3")
     # Create the history with owner-only permissions before SQLite opens it.
     restrict_database_file(path, create=True)
     with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
+        db.execute("PRAGMA secure_delete = ON")
         db.execute("""CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY, at REAL NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
-            status INTEGER, failed INTEGER NOT NULL, detail TEXT NOT NULL, reply_id TEXT
+            status INTEGER, failed INTEGER NOT NULL, detail TEXT NOT NULL, reply_id TEXT, labels TEXT
         )""")
+        if "labels" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
+            db.execute("BEGIN IMMEDIATE")
+            if "labels" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
+                db.execute("ALTER TABLE events ADD COLUMN labels TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS event_time ON events(at)")
         yield db
 
@@ -132,12 +194,12 @@ def prune_events():
         logger.warning("GuestPilot could not clean up operational events.")
 
 
-def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None):
+def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None, labels=None):
     try:
         with connection() as db:
             db.execute(
-                "INSERT INTO events(at,kind,operation,status,failed,detail,reply_id) VALUES (?,?,?,?,?,?,?)",
-                (time(), kind, operation, status, failed, detail[:600], reply_id),
+                "INSERT INTO events(at,kind,operation,status,failed,detail,reply_id,labels) VALUES (?,?,?,?,?,?,?,?)",
+                (time(), kind, operation, status, failed, detail[:600], reply_id, json.dumps(labels) if labels else None),
             )
             db.execute("DELETE FROM events WHERE id <= (SELECT max(id) - ? FROM events)", (MAX_EVENTS,))
     except (OSError, sqlite3.Error):
@@ -154,11 +216,13 @@ async def record_api(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception as exc:
-        await run_in_threadpool(record_event, "API", operation, 500, True, type(exc).__name__)
+        await run_in_threadpool(record_event, "API", operation, 500, True, type(exc).__name__,
+                                labels=getattr(request.state, "reply_labels", None))
         raise
     await run_in_threadpool(
         record_event, "API", operation, response.status_code, response.status_code >= 400,
         getattr(request.state, "operation_detail", ""), getattr(request.state, "operation_reply_id", None),
+        getattr(request.state, "reply_labels", None) if response.status_code >= 400 else None,
     )
     return response
 
@@ -177,17 +241,23 @@ def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depend
 
 
 @router.get("/ops")
-def dashboard():
+def dashboard(bundled: bool = False):
     dashboard_token()
     nonce = token_urlsafe(24)
-    html = Path(__file__).with_name("operations.html").read_text(encoding="utf-8")
+    html, source = dashboard_html(bundled)
     return HTMLResponse(html.replace("__NONCE__", nonce), headers={
-        "Cache-Control": "no-store",
+        "Cache-Control": "no-store", "X-GuestPilot-Dashboard": source,
         "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                                    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
     })
+
+
+def event_data(row):
+    event = dict(row)
+    event.update(json.loads(event.pop("labels") or "{}"))
+    return event
 
 
 @router.get("/ops/events", dependencies=[Depends(authorize)])
@@ -203,14 +273,14 @@ def events(window: Literal["24h", "7d"] = "24h", failures: bool = True, reply_id
                 (cutoff, target, target),
             ).fetchall()
             recent = db.execute(
-                """SELECT at, kind, operation, status, failed, detail, reply_id FROM events
+                """SELECT id, at, kind, operation, status, failed, detail, reply_id, labels FROM events
                    WHERE at >= ? AND (failed = 1 OR ? = 0) AND (? IS NULL OR reply_id = ?)
                    ORDER BY id DESC LIMIT 200""",
                 (cutoff, failures, target, target),
             ).fetchall()
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
-    return JSONResponse({"groups": [dict(row) for row in groups], "events": [dict(row) for row in recent]},
+    return JSONResponse({"groups": [dict(row) for row in groups], "events": [event_data(row) for row in recent]},
                         headers={"Cache-Control": "no-store"})
 
 
@@ -269,6 +339,20 @@ def delivery_status(outcome, callback_due):
     return "unconfirmed"
 
 
+def event_reason(event):
+    code = f"HTTP {event['status']}" if event["status"] else ""
+    return " · ".join(filter(None, (event["detail"], code))) or "Sem detalhe registado."
+
+
+def rejection_reason(event):
+    if event["detail"]:
+        return event["detail"]
+    return {400: "Pedido inválido", 401: "Autenticação inválida ou em falta",
+            403: "Acesso recusado", 404: "Alojamento não encontrado", 413: "Pedido demasiado grande",
+            422: "Dados inválidos", 429: "Fila de pedidos cheia", 503: "Serviço indisponível"}.get(
+                event["status"], "Sem detalhe registado")
+
+
 @router.get("/ops/conversations", dependencies=[Depends(authorize)])
 def conversations(request: Request, window: Literal["24h", "7d"] = "24h",
                   offset: Annotated[int, Query(ge=0)] = 0, failures: bool = False):
@@ -276,25 +360,56 @@ def conversations(request: Request, window: Literal["24h", "7d"] = "24h",
     page_size = 30
     try:
         with connection() as db:
-            outcomes = dict(db.execute(
-                """SELECT reply_id, (failed = 0 AND COALESCE(status, 0) BETWEEN 200 AND 299) FROM events
-                   WHERE kind = 'Callback' AND reply_id IS NOT NULL AND at >= ? ORDER BY id""",
+            db.row_factory = sqlite3.Row
+            # One API middleware event per rejected submission. Generation and callback
+            # events describe the same job, so only its terminal state counts.
+            rejected = {str(row["id"]): row for row in db.execute(
+                """SELECT id, at, status, detail, labels FROM events WHERE at >= ?
+                   AND kind = 'API' AND operation = 'Chatbot_CreateReply'
+                   AND status BETWEEN 400 AND 599 AND reply_id IS NULL""", (cutoff,)
+            )}
+            outcomes = {}
+            reasons = {}
+            for event in db.execute(
+                """SELECT kind, reply_id, failed, status, detail FROM events
+                   WHERE kind IN ('Callback', 'Resposta') AND reply_id IS NOT NULL AND at >= ? ORDER BY id""",
                 (time() - RETENTION,),
-            ))
+            ):
+                job = event["reply_id"]
+                if event["kind"] == "Callback":
+                    outcomes[job] = int(not event["failed"] and 200 <= (event["status"] or 0) < 300)
+                if event["failed"]:
+                    reasons[job, event["kind"]] = event_reason(event)
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
     rows, summary = request.app.state.reply_jobs.store.list_conversations(
-        cutoff, offset, page_size + 1, outcomes, failures,
+        cutoff, offset, page_size + 1, outcomes, failures, {k: v["at"] for k, v in rejected.items()},
     )
+    summary["failed"] += len(rejected)
+    items = []
+    for job, status, created, outcome, due, finished, thread, target, raw, labels, rejection in rows[:page_size]:
+        if rejection:
+            event = rejected[job]
+            items.append({
+                **json.loads(event["labels"] or "{}"), "event_id": event["id"], "status": "rejected",
+                "created_at": event["at"], "reason": rejection_reason(event), "http_status": event["status"],
+            })
+            continue
+        delivery = delivery_status(outcome, due)
+        reason = None
+        if status == "failed":
+            reason = reasons.get((job, "Resposta"), "Não foi possível gerar a resposta.")
+        elif delivery == "failed":
+            reason = reasons.get((job, "Callback"), "O envio falhou.")
+        items.append({
+            **json.loads(labels or "{}"), "reply_id": job, "status": status, "created_at": created,
+            "conversation_id": thread, "reply_to_message_id": target, "reason": reason,
+            "generated_at": finished if status == "completed" else None,
+            "preview": preview_text(raw), "delivery": delivery,
+        })
     return JSONResponse({
         "summary": summary,
-        "items": [
-            {"reply_id": reply_id, "status": status, "created_at": created_at,
-             "conversation_id": conversation_id, "reply_to_message_id": target,
-             "generated_at": finished if status == "completed" else None,
-             "preview": preview_text(raw), "delivery": delivery_status(outcome, callback_due)}
-            for reply_id, status, created_at, outcome, callback_due, finished, conversation_id, target, raw in rows[:page_size]
-        ],
+        "items": items,
         "next_offset": offset + page_size if len(rows) > page_size else None,
     }, headers={"Cache-Control": "no-store"})
 
@@ -304,7 +419,7 @@ def conversation(reply_id: UUID, request: Request):
     row = request.app.state.reply_jobs.store.get_conversation(str(reply_id))
     if row is None:
         raise HTTPException(404, "Conversa inexistente ou expirada.")
-    status, stored_result, messages, callback_due, finished = row
+    status, stored_result, messages, callback_due, finished, created, labels = row
     try:
         with connection() as db:
             db.row_factory = sqlite3.Row
@@ -325,6 +440,7 @@ def conversation(reply_id: UUID, request: Request):
     for message in history or ():
         message["text"] = display_text(message.get("text"))
     return JSONResponse({
+        **json.loads(labels or "{}"), "created_at": created,
         "reply_id": str(reply_id),
         "status": status,
         "delivery": delivery_status(outcome, callback_due),

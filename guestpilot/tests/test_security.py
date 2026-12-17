@@ -130,7 +130,7 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
             {"message_id": "M102", "sender": "H", "sent_at": "2027-01-02T14:35:00Z",
              "text": "We can provide a cot."},
         ]
-        payload = {"Messages": messages, "n_children": 1, "cot_requested": True}
+        payload = {"Messages": messages, "n_children": 1, "cot_requested": True, "GuestName": "Ana Silva"}
         calls = []
         release = Event()
 
@@ -162,7 +162,7 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await api("/health"), {"status": "ok"})
                 await api("/health", token="wrong", expected=401)
                 await api("/ops/conversations", expected=401)
-                await api(UNITS, [UNIT | {"PropertyCode": "APT-01", "Parking_IsAvailableFrom": "2027-01-01"}])
+                await api(UNITS, [UNIT | {"PropertyCode": "APT-01", "PropertyName": "Alfama", "Parking_IsAvailableFrom": "2027-01-01"}])
                 try:
                     accepted = await api(REPLY, payload, expected=202)
                     self.assertEqual(accepted["status"], "queued")
@@ -188,6 +188,12 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([m["message_id"] for m in record["messages"]], ["M101", "M102", "M103"])
                 listing = await api("/ops/conversations", token=dashboard)
                 self.assertEqual(listing["items"][0]["preview"], messages[0]["text"])
+                for row in (record, listing["items"][0]):
+                    self.assertEqual(row["guest_name"], "Ana Silva")
+                    self.assertEqual(row["apt_id"], "APT-01")
+                    self.assertEqual(row["apartment_name"], "Alfama")
+                    self.assertLessEqual(row["created_at"], row["generated_at"])
+                self.assertNotIn("guest_name", result)
                 self.assertEqual(listing["summary"], {"generated": 1, "delivered": 1, "failed": 0})
 
     async def test_readable_validation_and_private_diagnostics(self):
@@ -222,6 +228,124 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"secret-host", body)
         self.assertNotIn(b"private", body)
         self.assertIn("Messages[0] é do anfitrião", json.loads(body)["events"][0]["detail"])
+
+    async def test_rejected_labels_and_unauthorized_privacy(self):
+        from app import operations
+        from app.reply_database import ReplyStore
+        from types import SimpleNamespace
+
+        payload = {"reservation": {"GuestName": "Ana Silva", "email": "hidden@example.invalid"},
+                   "Messages": [{"message_id": "m", "sender": "H", "text": "Never save this"}]}
+        for auth, expected in [(f"Bearer {TOKEN}", 422), ("Bearer wrong", 401)]:
+            status, _ = await exchange(REPLY, [json.dumps(payload).encode()], auth)
+            self.assertEqual(status, expected)
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(reply_jobs=SimpleNamespace(store=ReplyStore()))))
+        result = operations.conversations(request, failures=True)
+        self.assertNotIn(b"Never save", result.body)
+        self.assertNotIn(b"hidden@", result.body)
+        data = json.loads(result.body)
+        self.assertEqual(data["summary"]["failed"], 2)
+        rejected = {row["http_status"]: row for row in data["items"]}
+        self.assertEqual(rejected[422]["apt_id"], QUERY["apt_id"])
+        self.assertEqual(rejected[422]["conversation_id"], QUERY["conversation_id"])
+        self.assertEqual(rejected[422]["guest_name"], "Ana Silva")
+        self.assertIn("Messages[0]", rejected[422]["reason"])
+        self.assertNotIn("guest_name", rejected[401])
+        self.assertNotIn("apt_id", rejected[401])
+        self.assertEqual(operations.request_labels({"Messages": [{"sender": "G", "text": "I'm Ana"}]}), {})
+        self.assertEqual(operations.request_labels({"Messages": [{"sender": "G", "sender_name": "Ana"}]}),
+                         {"guest_name": "Ana"})
+
+    def test_terminal_failures_and_rejections(self):
+        from app import operations
+        from app.reply_database import ReplyStore
+        from types import SimpleNamespace
+        from uuid import uuid4
+
+        store = ReplyStore()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(reply_jobs=SimpleNamespace(store=store))))
+        jobs = [str(uuid4()) for _ in range(4)]
+        for idx, job in enumerate(jobs):
+            store.insert(job, job, "{}", "{}", True)
+            store.claim_generation()
+            store.finish_generation(job, "failed" if idx == 0 else "completed", "{}")
+            store.finish_callback_attempt(job, 1, 120 if idx == 3 else None)
+            operations.record_event("Callback", "delivery", 500, True, "retry", job)
+        operations.record_event("Resposta", "generation", 503, True, "unavailable", jobs[0])
+        operations.record_event("Callback", "delivery", 502, True, "final", jobs[1])
+        operations.record_event("Callback", "delivery", 204, False, "success", jobs[2])
+        for operation in ("Health", "SetLodgingUnits", "chatbot_GetReply", "Chatbot_CreateReply"):
+            operations.record_event("API", operation, 500, True, "error")
+        data = json.loads(operations.conversations(request, failures=True).body)
+        self.assertEqual(data["summary"], {"generated": 3, "delivered": 1, "failed": 3})
+        self.assertEqual(len(data["items"]), 3)
+        rows = {item["status"]: item for item in data["items"]}
+        self.assertEqual(rows["rejected"]["http_status"], 500)
+        self.assertEqual(rows["failed"]["reply_id"], jobs[0])
+        self.assertEqual(rows["completed"]["delivery"], "failed")
+        self.assertIn("final", rows["completed"]["reason"])
+        for _ in range(31):
+            operations.record_event("API", "Chatbot_CreateReply", 422, True, "missing")
+        first = json.loads(operations.conversations(request, failures=True).body)
+        last = json.loads(operations.conversations(request, offset=first["next_offset"], failures=True).body)
+        self.assertEqual(len(first["items"]), 30)
+        self.assertEqual(len(last["items"]), 4)
+        self.assertIsNone(last["next_offset"])
+        with operations.connection() as db:
+            db.execute("UPDATE events SET at=0 WHERE kind='API'")
+        self.assertEqual(json.loads(operations.conversations(request).body)["summary"]["failed"], 2)
+
+    def test_dashboard_upgrade_preserves_existing_rows(self):
+        from app import operations
+        from app.reply_database import ReplyStore
+        from time import time
+        from uuid import uuid4
+
+        job = str(uuid4())
+        store = ReplyStore()
+        store.insert(job, job, "{}", "{}", False, conversation="[]")
+        operations.record_event("API", "Chatbot_CreateReply", 422, True, "legacy")
+        with store.connect() as db:
+            db.execute("ALTER TABLE reply_jobs DROP COLUMN labels")
+        with operations.connection() as db:
+            db.execute("ALTER TABLE events DROP COLUMN labels")
+        upgraded = ReplyStore()
+        self.assertEqual(upgraded.get_conversation(job)[2], "[]")
+        self.assertIsNone(upgraded.get_conversation(job)[-1])
+        event = json.loads(operations.events().body)["events"][0]
+        self.assertEqual(event["detail"], "legacy")
+        self.assertNotIn("guest_name", event)
+        with upgraded.connect() as db:
+            db.execute("UPDATE reply_jobs SET labels=?, created_at=0", ('{"guest_name":"Expired"}',))
+            upgraded.prune(db, time())
+            self.assertIsNone(db.execute("SELECT labels FROM reply_jobs").fetchone()[0])
+
+    def test_signed_dashboard_fallback(self):
+        from app import dashboard_assets as assets
+        from app.operations import dashboard
+        from tools import dashboard as publisher
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(publisher, "KEY", folder / "test.key"))
+        self.enterContext(patch.object(assets, "OVERRIDE", folder / assets.OVERRIDE.name))
+        key = publisher.signing_key(create=True)
+        public = base64.b64encode(key.public_key().public_bytes_raw()).decode()
+        self.enterContext(patch.dict(os.environ, GUESTPILOT_DASHBOARD_PUBLIC_KEY=public,
+                                     GUESTPILOT_DASHBOARD_TOKEN="x" * 40))
+        self.assertEqual(assets.dashboard_html()[1], "bundled")
+        with patch("builtins.print"):
+            publisher.publish(folder, key)
+        signed = assets.OVERRIDE.read_bytes()
+        response = dashboard()
+        self.assertEqual(response.headers["X-GuestPilot-Dashboard"], "signed")
+        self.assertNotIn(b"__NONCE__", response.body)
+        self.assertEqual(dashboard(True).headers["X-GuestPilot-Dashboard"], "bundled")
+        for content in [signed + b"bad", b"", b"x" * (assets.MAX_HTML + 65)]:
+            assets.OVERRIDE.write_bytes(content)
+            self.assertEqual(assets.dashboard_html()[1], "bundled")
+        assets.OVERRIDE.unlink()
+        (folder / "other").write_bytes(signed)
+        assets.OVERRIDE.symlink_to(folder / "other")
+        self.assertEqual(assets.dashboard_html()[1], "bundled")
 
     def test_swagger_limits(self):
         from app.pms_api import openapi_30, addon_version

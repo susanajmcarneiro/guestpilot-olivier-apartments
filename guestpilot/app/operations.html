@@ -78,6 +78,19 @@
     #diagnostics td { padding: .22rem 0; border: 0; }
     #diagnostics tr { padding: .75rem; border-bottom: 1px solid #d5dfd9; }
   }
+  #summary .failure-card { padding: 0; overflow: hidden; }
+  .failure-card button { border: 0; width: 100%; height: 100%; text-align: left; padding: clamp(.55rem, 2.2vw, 1rem); }
+  .failure-card button:focus-visible { outline-offset: -4px; }
+  .failure-card button:hover, .failure-card button[aria-pressed=true] { background: #f9e9e5; }
+  .failure-card strong { color: #962d24; }
+  .reference, .reason { grid-column: 1 / -1; font-size: .88rem; line-height: 1.45; }
+  .reason { color: #8e2b23; }
+  .rejection { background: white; border: 1px solid #e8cdc6; border-radius: .55rem; padding: .9rem; overflow-wrap: anywhere; }
+  .rejection summary { display: grid; gap: .45rem; }
+  .rejection .badge { justify-self: start; }
+  .rejection[open] { background: #fff9f7; }
+  .rejection p { margin-bottom: 0; }
+  #conversation-meta { white-space: pre-line; }
 </style>
 <main>
   <header><strong>GuestPilot</strong><button id="logout" type="button" hidden>Sair</button></header>
@@ -164,6 +177,37 @@
   const pageSize = 30;
   let token = "", loadSequence = 0, listSequence = 0, detailSequence = 0, offset = 0;
   let selectedReply = null, eventSource = null, eventReply = null;
+  function identity(item) {
+    const apartment = [item.apt_id, item.apartment_name].filter(Boolean).join(" · ");
+    return [apartment, item.guest_name && "Hóspede: " + item.guest_name].filter(Boolean).join(" · ");
+  }
+  function requested(item) {
+    return "Pedido em " + localTime.format(item.created_at * 1000);
+  }
+  function rejectionRow(item) {
+    const row = document.createElement("li"), panel = document.createElement("details");
+    const summary = document.createElement("summary"), technical = document.createElement("p");
+    panel.className = "rejection";
+    const fields = [
+      ["strong", "", identity(item) || "Pedido sem identificação"],
+      ["span", "badge failed", "Pedido rejeitado"],
+      ["time", "muted", requested(item)],
+      ["span", "reference muted", item.conversation_id ? "Conversa " + item.conversation_id : ""],
+      ["span", "reason", item.reason],
+      ["span", "muted", "Detalhes técnicos ▾"]
+    ];
+    for (const [tag, style, value] of fields) {
+      if (!value) continue;
+      const field = document.createElement(tag);
+      field.className = style;
+      field.textContent = value;
+      summary.append(field);
+    }
+    technical.textContent = "Chatbot_CreateReply · HTTP " + item.http_status + " · Evento " + item.event_id;
+    panel.append(summary, technical);
+    row.append(panel);
+    return row;
+  }
   function requestTitle(item) {
     return "Conversa " + (item.conversation_id ?? "sem identificação") + " · Pedido " + item.reply_id.slice(0, 8);
   }
@@ -201,14 +245,26 @@
       const data = await response.json();
       if (sequence !== listSequence) return;
       byId("summary").replaceChildren(...[
-        ["Respostas geradas", data.summary.generated], ["Enviadas ao OutSystems", data.summary.delivered], ["Falhas de geração ou envio", data.summary.failed]
+        ["Respostas geradas", data.summary.generated], ["Enviadas ao OutSystems", data.summary.delivered], ["Falhas", data.summary.failed]
       ].map(([label, total]) => {
         const card = document.createElement("li"), number = document.createElement("strong");
         number.textContent = total;
-        card.append(number, label);
+        if (label === "Falhas") {
+          card.className = "failure-card";
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.setAttribute("aria-pressed", String(byId("filter").checked));
+          toggle.append(number, byId("filter").checked ? "Falhas · Ver tudo" : "Falhas →");
+          toggle.addEventListener("click", () => {
+            byId("filter").checked = !byId("filter").checked;
+            changeFilters();
+          });
+          card.append(toggle);
+        } else card.append(number, label);
         return card;
       }));
       byId("conversation-list").replaceChildren(...data.items.map(item => {
+        if (item.status === "rejected") return rejectionRow(item);
         const row = document.createElement("li"), button = document.createElement("button");
         const date = document.createElement("time"), preview = document.createElement("span");
         const badge = document.createElement("span");
@@ -217,14 +273,22 @@
         button.dataset.replyId = item.reply_id;
         if (item.reply_id === selectedReply) button.setAttribute("aria-current", "true");
         const title = document.createElement("strong");
-        title.textContent = requestTitle(item);
-        date.textContent = (item.generated_at ? "Gerada " : "Pedido ") +
-          localTime.format((item.generated_at ?? item.created_at) * 1000);
+        const reference = document.createElement("span");
+        reference.className = "reference muted";
+        reference.textContent = requestTitle(item);
+        title.textContent = identity(item) || "Dados do alojamento indisponíveis";
+        date.textContent = requested(item);
         preview.className = "preview";
         preview.textContent = item.preview || "Sem pré-visualização";
         badge.classList.add("badge", item.status === "completed" ? item.delivery : item.status);
         badge.textContent = item.status === "completed" ? deliveryLabels[item.delivery] : statuses[item.status];
-        button.append(title, date, badge, preview);
+        button.append(title, date, badge, preview, reference);
+        if (item.reason) {
+          const reason = document.createElement("span");
+          reason.className = "reason";
+          reason.textContent = item.reason;
+          button.append(reason);
+        }
         button.addEventListener("click", () => loadConversation(item.reply_id, true));
         row.append(button);
         return row;
@@ -265,9 +329,9 @@
       const data = await response.json();
       if (sequence !== detailSequence) return;
       const state = statuses[data.status] || data.status;
-      byId("conversation-title").textContent = requestTitle(data);
+      byId("conversation-title").textContent = identity(data) || "Resposta do GuestPilot";
       const status = data.status === "completed" ? deliveryLabels[data.delivery] : state;
-      byId("conversation-meta").textContent = "Estado: " + status + (data.generated_at
+      byId("conversation-meta").textContent = requestTitle(data) + "\n" + requested(data) + "\nEstado: " + status + (data.generated_at
         ? " · Gerada em " + localTime.format(data.generated_at * 1000) + " (Lisboa)" : "");
       const errors = data.errors.map(event => {
         const type = event.kind === "Callback" ? "Envio ao OutSystems" : event.kind === "Resposta" ? "Geração" : event.operation;
@@ -398,6 +462,12 @@
           info.append(title, list, "O pedido foi rejeitado antes da criação da resposta. O texto não foi guardado.");
           detail.append(info);
         } else detail.textContent = event.detail || "—";
+        if (identity(event) || event.conversation_id) {
+          const context = document.createElement("p");
+          context.textContent = [identity(event), event.conversation_id && "Conversa " + event.conversation_id]
+            .filter(Boolean).join(" · ");
+          detail.append(context);
+        }
         if (event.reply_id) {
           const open = document.createElement("button");
           open.type = "button";

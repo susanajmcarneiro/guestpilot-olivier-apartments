@@ -32,6 +32,8 @@ class ReplyStore:
                 )
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(reply_jobs)")}
+            if "labels" not in columns:
+                db.execute("ALTER TABLE reply_jobs ADD COLUMN labels TEXT")
             if "conversation" not in columns:
                 db.execute("ALTER TABLE reply_jobs ADD COLUMN conversation TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS reply_jobs_finished_at ON reply_jobs(finished_at)")
@@ -46,7 +48,7 @@ class ReplyStore:
     def prune(db, now):
         cutoff = now - RETENTION_SECONDS
         db.execute("DELETE FROM reply_jobs WHERE finished_at <= ?", (cutoff,))
-        db.execute("""UPDATE reply_jobs SET conversation = NULL
+        db.execute("""UPDATE reply_jobs SET conversation = NULL, labels = NULL
                       WHERE finished_at IS NULL AND created_at <= ? AND conversation IS NOT NULL""", (cutoff,))
 
     def cleanup(self):
@@ -61,10 +63,10 @@ class ReplyStore:
                 (job_id, fingerprint, time() - RETENTION_SECONDS),
             ).fetchone()
 
-    def list_conversations(self, cutoff, offset, limit, callback_outcomes, failures):
+    def list_conversations(self, cutoff, offset, limit, callback_outcomes, failures, rejections):
         period = """
             WITH period AS (
-                SELECT jobs.*, callback.value AS delivered,
+                SELECT jobs.id, jobs.status, jobs.created_at, jobs.finished_at, callback.value AS delivered,
                        CASE WHEN jobs.status = 'failed' OR
                            (callback.value = 0 AND jobs.callback_due IS NULL)
                            THEN 1 ELSE 0 END AS failed
@@ -82,27 +84,36 @@ class ReplyStore:
                 FROM period
             """, parameters).fetchone()
             rows = db.execute(period + """
-                SELECT id, status, created_at, delivered, callback_due, finished_at,
+                , timeline AS (
+                    SELECT id, COALESCE(finished_at, created_at) AS at, 0 AS rejected
+                    FROM period WHERE failed = 1 OR ? = 0
+                    UNION ALL
+                    SELECT key, value, 1 FROM json_each(?)
+                ), page AS (
+                    SELECT * FROM timeline ORDER BY at DESC, rejected, id LIMIT ? OFFSET ?
+                )
+                SELECT page.id, j.status, j.created_at, delivered, j.callback_due, j.finished_at,
                        result ->> 'conversation_id', result ->> 'reply_to_message_id',
                        (SELECT message.value FROM json_each(conversation) AS message
                         WHERE message.value ->> 'sender' = 'G'
-                          AND message.value ->> 'message_id' = CAST(period.result ->> 'reply_to_message_id' AS TEXT)
-                        LIMIT 1)
-                FROM period WHERE failed = 1 OR ? = 0
-                ORDER BY COALESCE(finished_at, created_at) DESC, id LIMIT ? OFFSET ?
-            """, (*parameters, failures, limit, offset)).fetchall()
+                          AND message.value ->> 'message_id' = CAST(j.result ->> 'reply_to_message_id' AS TEXT)
+                        LIMIT 1), labels, page.rejected
+                FROM page LEFT JOIN period ON page.rejected = 0 AND period.id = page.id
+                LEFT JOIN reply_jobs AS j ON j.id = period.id
+                ORDER BY page.at DESC, page.rejected, page.id
+            """, (*parameters, failures, json.dumps(rejections), limit, offset)).fetchall()
         return rows, {"generated": generated, "delivered": delivered, "failed": failed}
 
     def get_conversation(self, reply_id):
         cutoff = time() - RETENTION_SECONDS
         with self.connect() as db:
             return db.execute(
-                """SELECT status, result, conversation, callback_due, finished_at FROM reply_jobs
+                """SELECT status, result, conversation, callback_due, finished_at, created_at, labels FROM reply_jobs
                    WHERE id = ? AND COALESCE(finished_at, created_at) > ?""",
                 (reply_id, cutoff),
             ).fetchone()
 
-    def insert(self, job_id, fingerprint, result, generation_input, callback_enabled, *, conversation=None):
+    def insert(self, job_id, fingerprint, result, generation_input, callback_enabled, *, conversation=None, labels=None):
         now = time()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -117,9 +128,10 @@ class ReplyStore:
                 raise HTTPException(429, "Reply service is busy. Try again shortly.",
                                     headers={"Retry-After": "5"})
             db.execute(
-                """INSERT INTO reply_jobs (id, fingerprint, created_at, result, generation_input, callback_due, conversation)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (job_id, fingerprint, now, result, generation_input, now if callback_enabled else None, conversation),
+                """INSERT INTO reply_jobs (id, fingerprint, created_at, result, generation_input, callback_due, conversation, labels)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (job_id, fingerprint, now, result, generation_input, now if callback_enabled else None, conversation,
+                 json.dumps(labels) if labels else None),
             )
             return "queued", result
 

@@ -33,7 +33,7 @@ from pydantic.json_schema import SkipJsonSchema
 from app.reply_context import (
     MAX_PHOTO_BYTES, PHOTO_PLACEHOLDER, ReplyRequest, Id, build_reply, prepare_photo, require_pms_token,
 )
-from app.operations import ERROR_DETAILS, prune_events, record_event
+from app.operations import ERROR_DETAILS, apartment_label, first_label, prune_events, record_event
 from app.pms_database import load_lodging_unit, remove_booking_snapshot
 from app.pms_validation import ExportRoute, FIELD_ERRORS, UTC_TIMESTAMP_SCHEMA, require_utc_timestamp
 from app.reply_database import ReplyStore
@@ -394,7 +394,7 @@ def prepare_inline_photos(attachments):
     return photos
 
 
-def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inline_photos):
+def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inline_photos, labels):
     last_index = len(payload.messages) - 1
     latest = payload.messages[-1]
     if last_index not in inline_photos and not (latest.text or "").strip():
@@ -437,7 +437,7 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
     ]
     row = queue.store.insert(str(result.reply_id), fingerprint, result.model_dump_json(exclude_none=True),
                              json.dumps(data, ensure_ascii=True), queue.callback is not None,
-                             conversation=json.dumps(conversation, ensure_ascii=True))
+                             conversation=json.dumps(conversation, ensure_ascii=True), labels=labels)
     return load_result(row)
 
 
@@ -530,13 +530,17 @@ def submit_reply(
         return result
 
     apartment = load_lodging_unit(apt_id)
+    labels = request.state.reply_labels
+    if name := apartment_label(apartment) or first_label(apartment, "Name", "name"):
+        labels["apartment_name"] = name
     attachments = {}
     for index, message in enumerate(payload.messages):
         values = [message.photo_base64] if message.photo_base64 is not None else []
         values.extend(message.photos_base64 or [])
         if values:
             attachments[index] = values
-    result = enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, prepare_inline_photos(attachments))
+    result = enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, prepare_inline_photos(attachments),
+                               {k: v for k, v in labels.items() if k != "conversation_id"})
     request.state.operation_reply_id = str(result.reply_id)
     return result
 
