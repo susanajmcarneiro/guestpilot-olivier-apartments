@@ -86,18 +86,18 @@
   .reference, .reason { grid-column: 1 / -1; font-size: .88rem; line-height: 1.45; }
   .reason { color: #8e2b23; }
   .rejection { border-color: #e8cdc6; }
-  #rejected { width: min(42rem, 87vw); max-height: 83vh; border: 0; border-radius: .8rem; color: inherit; overflow-wrap: anywhere; }
-  #rejected::backdrop { background: #10251fcc; }
-  #rejected header { position: sticky; top: -1rem; padding: 1rem 0 .6rem; background: white; }
-  #rejected h2 { margin: 0; }
-  #submitted { list-style: none; padding: 0; }
-  #submitted li { padding: .9rem; margin-bottom: .7rem; border-radius: .5rem; background: #f3f4f4; }
-  #submitted .guest { background: #edf5f0; border-left: .25rem solid #458464; }
-  #submitted .host { background: #edf1f8; border-left: .25rem solid #55749a; }
-  #submitted .final { outline: 2px solid #bc6726; outline-offset: 1px; }
-  #submitted .badge { display: inline-block; margin: .25rem; }
-  #submitted p { white-space: pre-wrap; margin: .35rem 0; }
-  #submitted img { max-width: 100%; margin-right: .4rem; border-radius: .45rem; }
+  .rejection[aria-expanded="true"] { border-color: #bc6726; background: #fff9f7; }
+  .inspection { padding: .8rem; background: white; border-radius: .5rem; overflow-wrap: anywhere; }
+  .inspection > p { margin: .25rem 0; }
+  .inspection summary { color: #4a6156; font-size: .9rem; }
+  .submitted { list-style: none; padding: 0; }
+  .submitted li { padding: .9rem; margin-bottom: .7rem; border-radius: .5rem; background: #f3f4f4; }
+  .submitted .guest { background: #edf5f0; border-left: .25rem solid #458464; }
+  .submitted .host { background: #edf1f8; border-left: .25rem solid #55749a; }
+  .submitted .final { outline: 2px solid #bc6726; outline-offset: 1px; }
+  .submitted .badge { display: inline-block; margin: .25rem; }
+  .submitted p { white-space: pre-wrap; margin: .35rem 0; }
+  .submitted img { max-width: 100%; margin-right: .4rem; border-radius: .45rem; }
   #conversation-meta { white-space: pre-line; }
 </style>
 <main>
@@ -155,22 +155,6 @@
         </section>
       </article>
     </div>
-    <dialog id="rejected" aria-labelledby="rejected-header">
-      <header>
-        <h2 id="rejected-header"></h2>
-        <button id="close-rejected" type="button" autofocus>Fechar</button>
-      </header>
-      <p class="muted" id="rejected-meta"></p>
-      <p class="error" id="rejected-error"></p>
-      <details id="rejected-info">
-        <summary>Detalhes técnicos</summary>
-        <p class="prose" id="rejected-tech"></p>
-      </details>
-      <h3>Conversa enviada pelo OutSystems</h3>
-      <p class="muted" id="rejected-note"></p>
-      <button id="jump-final" type="button">Ir para a última mensagem ↓</button>
-      <ol id="submitted"></ol>
-    </dialog>
     <details id="diagnostics">
       <summary>Diagnóstico técnico</summary>
       <p class="muted">Até 200 eventos por consulta. O histórico guarda até 7 dias ou 10 000 eventos.</p>
@@ -227,8 +211,7 @@
       ["time", "muted", requested(item)],
       ["span", "badge failed", "Pedido rejeitado"],
       ["span", "reference muted", (item.conversation_id && identity(item) ? "Conversa " + item.conversation_id + " · " : "") + "Pedido #" + item.event_id],
-      ["span", "reason", explanation(item)],
-      ["span", "reference", "Inspecionar pedido →"]
+      ["span", "reason", explanation(item)]
     ];
     for (const [tag, style, value] of fields) {
       const field = document.createElement(tag);
@@ -236,22 +219,9 @@
       field.textContent = value;
       button.append(field);
     }
-    button.addEventListener("click", () => inspectRejection(item));
     row.append(button);
+    inlineInspection(button, item.event_id, row);
     return row;
-  }
-  let rejectionSequence = 0;
-  function resetRejection() {
-    rejectionSequence++;
-    byId("submitted").replaceChildren();
-    byId("rejected-header").textContent = "";
-    byId("rejected-meta").textContent = "";
-    byId("rejected-error").textContent = "";
-    byId("rejected-tech").replaceChildren();
-    byId("rejected-info").open = false;
-    byId("rejected-info").hidden = true;
-    byId("rejected-note").textContent = "";
-    byId("jump-final").hidden = true;
   }
   function submittedMessage(message, data) {
     const item = document.createElement("li");
@@ -293,45 +263,76 @@
     }
     return item;
   }
-  async function inspectRejection(item) {
-    resetRejection();
-    const sequence = rejectionSequence, dialog = byId("rejected");
-    byId("rejected-header").textContent = "A abrir pedido…";
-    dialog.showModal();
-    dialog.scrollTop = 0;
-    try {
-      const response = await authenticatedFetch("ops/rejections/" + encodeURIComponent(item.event_id));
-      if (sequence !== rejectionSequence) return;
-      if (response.status === 401) { unauthorized(); return; }
-      if (!response.ok && response.status !== 404) throw new Error();
-      const data = response.status === 404 ? item : await response.json();
-      if (sequence !== rejectionSequence) return;
-      byId("rejected-header").textContent = rejectionTitle(data);
-      byId("rejected-meta").textContent = [requested(data) + " (Lisboa)", "Pedido #" + data.event_id,
-        data.conversation_id && "Conversa " + data.conversation_id].filter(Boolean).join(" · ");
-      byId("rejected-error").textContent = "Pedido rejeitado · " + explanation(data);
-      byId("rejected-info").hidden = false;
-      byId("rejected-tech").textContent = "Chatbot_CreateReply · HTTP " + data.http_status + "\n" + data.reason;
-      const note = byId("rejected-note"), submission = data.submission;
-      if (!submission) {
-        note.textContent = [401, 403, 413].includes(data.http_status)
-          ? "O conteúdo deste pedido não foi guardado."
-          : "Sem histórico disponível. O pedido pode ser anterior ao registo, ter formato inválido ou ter atingido o limite de armazenamento.";
+  function inlineInspection(button, id, container, diagnostic = false) {
+    const label = document.createElement("span");
+    label.className = "reference";
+    const closed = diagnostic ? "Ver pedido #" + id + " ▾" : "Ver detalhes ▾";
+    label.textContent = closed;
+    button.append(label);
+    button.setAttribute("aria-expanded", "false");
+    let panel = null;
+    button.addEventListener("click", async () => {
+      if (panel) {
+        panel.remove();
+        if (diagnostic) container.remove();
+        panel = null;
+        label.textContent = closed;
+        button.setAttribute("aria-expanded", "false");
         return;
       }
-      if (!submission.count) { note.textContent = "A lista foi enviada vazia."; return; }
-      const missing = submission.count - submission.messages.length;
-      note.textContent = "Ordem original · " + submission.count + " mensagem(ns). Dados sensíveis podem estar ocultos." +
-        (missing ? " Histórico parcial. Mensagens omitidas por limite de espaço: " + missing + "." : "");
-      byId("submitted").replaceChildren(...submission.messages.map(message => submittedMessage(message, data)));
-      byId("jump-final").hidden = submission.count < 2;
-    } catch {
-      if (sequence === rejectionSequence) byId("rejected-header").textContent = "Pedido indisponível ou expirado.";
-    }
+      label.textContent = "Recolher ▴";
+      button.setAttribute("aria-expanded", "true");
+      const section = document.createElement("section");
+      panel = section;
+      section.className = "inspection";
+      section.textContent = "A carregar…";
+      if (diagnostic) {
+        button.closest("tr").after(container);
+        container.cells[0].append(section);
+      } else container.append(section);
+      try {
+        const response = await authenticatedFetch("ops/rejections/" + encodeURIComponent(id));
+        if (!section.isConnected) return;
+        if (response.status === 401) { unauthorized(); return; }
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!section.isConnected) return;
+        section.replaceChildren();
+        const submission = data.submission;
+        if (submission?.count) {
+          const note = document.createElement("p"), list = document.createElement("ol");
+          note.className = "muted";
+          list.className = "submitted";
+          const missing = submission.count - submission.messages.length;
+          note.textContent = "Ordem original · Dados sensíveis podem estar ocultos." +
+            (missing ? " Mensagens omitidas: " + missing : "");
+          section.append(note);
+          if (submission.messages.length > 3) {
+            const jump = document.createElement("button");
+            jump.type = "button";
+            jump.textContent = "Ir para a última mensagem ↓";
+            jump.addEventListener("click", () => list.lastElementChild?.scrollIntoView({block: "end"}));
+            section.append(jump);
+          }
+          list.append(...submission.messages.map(message => submittedMessage(message, data)));
+          section.append(list);
+        } else {
+          const note = document.createElement("p");
+          note.className = "muted";
+          note.textContent = submission ? "A lista foi enviada vazia." : "Sem histórico disponível.";
+          section.append(note);
+        }
+        if (!diagnostic) {
+          const technical = document.createElement("details"), title = document.createElement("summary");
+          title.textContent = "Chatbot_CreateReply · HTTP " + data.http_status;
+          technical.append(title, data.reason);
+          section.append(technical);
+        }
+      } catch {
+        section.textContent = "Pedido indisponível ou expirado.";
+      }
+    });
   }
-  byId("close-rejected").addEventListener("click", () => byId("rejected").close());
-  byId("rejected").addEventListener("close", resetRejection);
-  byId("jump-final").addEventListener("click", () => byId("submitted").lastElementChild?.scrollIntoView({block: "end"}));
   function requestTitle(item) {
     return "Conversa " + (item.conversation_id ?? "sem identificação") + " · Pedido " + item.reply_id.slice(0, 8);
   }
@@ -514,8 +515,6 @@
     byId("status").textContent = "Token do painel inválido.";
   }
   function logout() {
-    if (byId("rejected").open) byId("rejected").close();
-    resetRejection();
     loadSequence++;
     listSequence++;
     clearConversation();
@@ -593,9 +592,9 @@
         } else if (event.failed && event.operation === "Chatbot_CreateReply" && event.kind === "API") {
           const open = document.createElement("button");
           open.type = "button";
-          open.textContent = "Inspecionar pedido #" + event.id;
-          open.addEventListener("click", () => inspectRejection({...event, event_id: event.id, http_status: event.status,
-            reason: event.detail || "Sem detalhe registado", created_at: event.at}));
+          const expanded = document.createElement("tr");
+          expanded.insertCell().colSpan = 6;
+          inlineInspection(open, event.id, expanded, true);
           action.append(open);
         } else action.textContent = "—";
         return row;

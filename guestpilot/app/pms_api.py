@@ -10,7 +10,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, FiniteFloat, WithJsonSchema, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -80,7 +80,9 @@ async def validation_error(request, exc):
 @app.get("/docs", include_in_schema=False)
 def swagger(request: Request):
     root_path = request.scope.get("root_path", "").rstrip("/")
-    return get_swagger_ui_html(openapi_url=f"{root_path}/openapi-3.0.json", title="GuestPilot API")
+    page = get_swagger_ui_html(openapi_url=f"{root_path}/openapi-3.0.json", title="GuestPilot API")
+    style = "<style>.swagger-ui .renderedMarkdown :not(pre) > code, .swagger-ui .markdown :not(pre) > code { color: #000; }</style>"
+    return HTMLResponse(page.body.decode().replace("</head>", style + "</head>", 1))
 
 
 @app.get("/openapi-3.0.json", include_in_schema=False)

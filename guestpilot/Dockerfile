@@ -31,7 +31,9 @@ COPY app/ ./app/
 RUN python -c "import os, secrets; from app import ha_start; \
     from app.pms_api import app, openapi_30; from app.operations import dashboard; \
     os.environ['GUESTPILOT_DASHBOARD_TOKEN'] = secrets.token_urlsafe(32); \
-    assert b'generated-reply' in dashboard().body; \
+    page = dashboard(bundled=True); \
+    assert page.headers['X-GuestPilot-Dashboard'] == 'bundled'; \
+    assert b'generated-reply' in page.body and b'inlineInspection' in page.body; \
     assert openapi_30()['info']['version'] == app.version"
 
 EXPOSE 8000

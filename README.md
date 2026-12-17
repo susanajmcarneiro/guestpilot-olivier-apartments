@@ -90,7 +90,7 @@ Escolhe as últimas 24 horas ou os últimos 7 dias. Clica em **Falhas** para ver
 
 ### Inspecionar pedidos rejeitados
 
-- Abre **Falhas → Inspecionar pedido** ou usa o mesmo botão no diagnóstico técnico.
+- Em **Falhas**, clica em **Ver detalhes**. No diagnóstico técnico, usa **Ver pedido**. Clica em **Recolher** para fechar.
 - A lista conserva a ordem e as datas enviadas. O destaque final indica a última posição da lista. Se a validação identificar um anfitrião como autor da mensagem mais recente, o painel assinala também essa posição.
 - **Privacidade** · Só o detalhe autenticado mostra a conversa. O painel oculta ligações, credenciais reconhecidas e contactos detetados. A filtragem automática não garante a remoção de todos os dados pessoais. Não envies credenciais nas mensagens.
 - **Anexos** · Até quatro miniaturas JPEG por pedido, com 160 píxeis de lado máximo. Só se processam imagens locais até 512 KiB de Base64, 2 megapíxeis e 4096 píxeis por lado. As restantes contam como anexos sem miniatura.
