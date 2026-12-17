@@ -70,10 +70,33 @@ VALIDATION_MESSAGES = {
 
 
 FIELD_ERRORS = {
-    ("query.apt_id", "string_too_short"): "Falta o código do apartamento",
-    ("query.n_guests", "greater_than_equal"): "Indique pelo menos um hóspede",
-    ("body.Messages", "too_short"): "O pedido não contém mensagens",
+    ("apt_id", "string_too_short"): "Indique o código do apartamento (1 a 200 caracteres após remover espaços nas extremidades).",
+    ("n_guests", "greater_than_equal"): "Indique pelo menos 1 hóspede.",
+    ("Messages", "too_short"): "Envie pelo menos 1 mensagem na lista Messages.",
+    ("sender", "literal_error"): "Use G para hóspede ou H para anfitrião.",
+    ("n_children", "greater_than_equal"): "O número de crianças deve ser igual ou superior a 0.",
+    ("photos_base64", "too_long"): "Envie no máximo 30 fotografias por pedido.",
 }
+
+
+def validation_message(error):
+    field = error["loc"][-1] if error["loc"] else None
+    kind = error["type"]
+    cause = error.get("ctx", {}).get("error")
+    if hasattr(cause, "submitted_index"):
+        return (f"Messages[{cause.submitted_index}] é do anfitrião. Após ordenar por sent_at, "
+                "a mensagem mais recente deve ser do hóspede (G).")
+    if kind == "missing":
+        return "Campo obrigatório."
+    if field == "n_guests" and kind == "value_error":
+        return "Indique um número inteiro de hóspedes igual ou superior a 1."
+    if (field, kind) in FIELD_ERRORS:
+        return FIELD_ERRORS[field, kind]
+    if field in ("conversation_id", "booking_id", "apt_id", "message_id") and kind in (
+        "string_too_short", "string_too_long"
+    ):
+        return "Indique um identificador com 1 a 200 caracteres após remover espaços nas extremidades."
+    return VALIDATION_MESSAGES.get(error["msg"])
 
 
 def validation_detail(errors):
@@ -83,9 +106,7 @@ def validation_detail(errors):
             str(part) if isinstance(part, int) or (isinstance(part, str) and part in KNOWN_FIELDS) else "?"
             for part in error["loc"][:8]
         )
-        kind = error["type"]
-        message = FIELD_ERRORS.get((location, kind), VALIDATION_MESSAGES.get(error["msg"]))
-        issues.append(f"{location}: {message or kind}")
+        issues.append(f"{location}: {validation_message(error) or error['type']}")
     return " · ".join(issues)
 
 
@@ -170,19 +191,22 @@ def dashboard():
 
 
 @router.get("/ops/events", dependencies=[Depends(authorize)])
-def events(window: Literal["24h", "7d"] = "24h", failures: bool = True):
+def events(window: Literal["24h", "7d"] = "24h", failures: bool = True, reply_id: UUID | None = None):
+    target = str(reply_id) if reply_id else None
     cutoff = time() - (86400 if window == "24h" else RETENTION)
     try:
         with connection() as db:
             db.row_factory = sqlite3.Row
             groups = db.execute(
-                "SELECT kind, status, failed, count(*) AS total FROM events WHERE at >= ? GROUP BY kind, status, failed",
-                (cutoff,),
+                """SELECT kind, status, failed, count(*) AS total FROM events
+                   WHERE at >= ? AND (? IS NULL OR reply_id = ?) GROUP BY kind, status, failed""",
+                (cutoff, target, target),
             ).fetchall()
             recent = db.execute(
                 """SELECT at, kind, operation, status, failed, detail, reply_id FROM events
-                   WHERE at >= ? AND (failed = 1 OR ? = 0) ORDER BY id DESC LIMIT 200""",
-                (cutoff, failures),
+                   WHERE at >= ? AND (failed = 1 OR ? = 0) AND (? IS NULL OR reply_id = ?)
+                   ORDER BY id DESC LIMIT 200""",
+                (cutoff, failures, target, target),
             ).fetchall()
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(503, "Histórico temporariamente indisponível.") from exc

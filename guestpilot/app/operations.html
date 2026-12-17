@@ -63,6 +63,21 @@
   .conversation strong { grid-column: 1 / -1; }
   .internal { background: #fcf6e8; padding: .2rem 1rem; border-radius: .4rem; }
   @media (max-width: 35rem) { .conversation { grid-template-columns: 1fr; } .badge { justify-self: start; } }
+  #diagnostics { scroll-margin-top: 1rem; }
+  #diagnostics > summary { font-size: 1.1rem; padding: .5rem 0; }
+  .table { max-height: 65vh; }
+  th { position: sticky; top: 0; }
+  tbody tr:hover, tbody tr:focus-within { background: #edf5f0; }
+  td button, .link { font-size: .9rem; color: #205643; border-color: #b5cfc2; }
+  td button:hover, .link:hover { background: #e8f2ed; }
+  td details summary { color: #862d23; }
+  td details li { margin-bottom: .5rem; }
+  @media (max-width: 46rem) {
+    #diagnostics table, #diagnostics tbody, #diagnostics tr, #diagnostics td { display: block; }
+    #diagnostics thead { position: absolute; clip-path: inset(100%); }
+    #diagnostics td { padding: .22rem 0; border: 0; }
+    #diagnostics tr { padding: .75rem; border-bottom: 1px solid #d5dfd9; }
+  }
 </style>
 <main>
   <header><strong>GuestPilot</strong><button id="logout" type="button" hidden>Sair</button></header>
@@ -78,6 +93,7 @@
       <label>Período <select id="window"><option value="24h">Últimas 24 horas</option><option value="7d">Últimos 7 dias</option></select></label>
       <label class="checkbox"><input type="checkbox" id="filter"> Só falhas</label>
       <button id="refresh" type="button">Atualizar</button>
+      <button id="jump-events" class="link" type="button">Ver diagnóstico técnico ↓</button>
     </div>
     <div id="workspace">
       <section aria-label="Conversas recentes">
@@ -93,6 +109,10 @@
           <div><h2 id="conversation-title" tabindex="-1">Conversa</h2><p id="conversation-meta" class="muted"></p></div>
           <button id="close-conversation" type="button">Fechar</button>
         </header>
+        <p class="controls">
+          <button type="button" class="link" id="related">Ver eventos deste pedido</button>
+          <button type="button" id="back-event" hidden>Voltar ao diagnóstico</button>
+        </p>
         <section id="conversation-errors" class="error" hidden>
           <h3>Problemas nesta resposta</h3>
           <ul id="errors"></ul>
@@ -117,10 +137,14 @@
     <details id="diagnostics">
       <summary>Diagnóstico técnico</summary>
       <p class="muted">Até 200 eventos por consulta. O histórico guarda até 7 dias ou 10 000 eventos.</p>
+      <div class="controls">
+        <button id="all-events" type="button" hidden>Mostrar todos os pedidos</button>
+        <button id="jump-list" type="button">↑ Voltar às conversas</button>
+      </div>
       <p id="diagnostic-status" role="status"></p>
       <div class="table" tabindex="0" role="region" aria-label="Eventos recentes">
         <table>
-          <thead><tr><th>Hora</th><th>Tipo</th><th>Operação</th><th>Resultado</th><th>Detalhe</th><th>ID da resposta</th></tr></thead>
+          <thead><tr><th>Hora</th><th>Tipo</th><th>Operação</th><th>Resultado</th><th>Detalhe</th><th>Pedido</th></tr></thead>
           <tbody id="results"></tbody>
         </table>
       </div>
@@ -139,12 +163,14 @@
   };
   const pageSize = 30;
   let token = "", loadSequence = 0, listSequence = 0, detailSequence = 0, offset = 0;
-  let selectedReply = null;
+  let selectedReply = null, eventSource = null, eventReply = null;
   function requestTitle(item) {
     return "Conversa " + (item.conversation_id ?? "sem identificação") + " · Pedido " + item.reply_id.slice(0, 8);
   }
   function clearConversation() {
     detailSequence++;
+    eventSource = null;
+    byId("back-event").hidden = true;
     selectedReply = null;
     byId("conversation-detail").hidden = true;
     byId("history").open = false;
@@ -218,8 +244,12 @@
         = "Não foi possível carregar as conversas.";
     }
   }
-  async function loadConversation(replyId, focus = false) {
+  async function loadConversation(replyId, focus = false, source = null) {
     if (replyId !== selectedReply) clearConversation();
+    if (focus) {
+      eventSource = source;
+      byId("back-event").hidden = !source;
+    }
     selectedReply = replyId;
     const sequence = ++detailSequence;
     try {
@@ -228,7 +258,7 @@
       if (response.status === 401) { unauthorized(); return; }
       if (response.status === 404) {
         clearConversation();
-        byId("conversation-status").textContent = "Conversa inexistente ou expirada.";
+        byId(source ? "diagnostic-status" : "conversation-status").textContent = "Conversa inexistente ou expirada.";
         return;
       }
       if (!response.ok) throw new Error();
@@ -288,7 +318,7 @@
       byId("conversation-detail").hidden = false;
       if (focus) byId("conversation-title").focus();
     } catch {
-      if (sequence === detailSequence) byId("conversation-status").textContent = "Não foi possível abrir a conversa.";
+      if (sequence === detailSequence) byId(source ? "diagnostic-status" : "conversation-status").textContent = "Não foi possível abrir a conversa.";
     }
   }
   function unauthorized() {
@@ -306,6 +336,7 @@
     byId("token").value = "";
     byId("dashboard").hidden = true;
     byId("logout").hidden = true;
+    eventReply = null;
     byId("diagnostics").open = false;
     byId("diagnostic-status").textContent = "";
     byId("login").hidden = false;
@@ -313,10 +344,29 @@
     byId("summary").replaceChildren();
     byId("status").textContent = "";
   }
+  function showEvents(reply = null) {
+    eventReply = reply;
+    const panel = byId("diagnostics");
+    if (panel.open) loadDiagnostics();
+    else panel.open = true;
+    panel.scrollIntoView();
+    byId("jump-list").focus({preventScroll: true});
+  }
+  byId("jump-events").addEventListener("click", () => showEvents());
+  byId("related").addEventListener("click", () => showEvents(selectedReply));
+  byId("all-events").addEventListener("click", () => showEvents());
+  byId("jump-list").addEventListener("click", () => byId("refresh").focus());
+  byId("back-event").addEventListener("click", () => {
+    if (eventSource?.isConnected && byId("diagnostics").open) eventSource.focus();
+    else showEvents(eventReply);
+  });
   async function loadDiagnostics() {
     if (!token || !byId("diagnostics").open) return;
     const sequence = ++loadSequence;
     const query = new URLSearchParams({window: byId("window").value, failures: byId("filter").checked});
+    byId("all-events").hidden = !eventReply;
+    byId("results").replaceChildren();
+    if (eventReply) query.set("reply_id", eventReply);
     byId("diagnostic-status").textContent = "A carregar eventos…";
     try {
       const response = await authenticatedFetch("ops/events?" + query);
@@ -333,11 +383,33 @@
         if (event.failed) row.className = "failed";
         for (const value of [
           localTime.format(event.at * 1000), event.kind, event.operation,
-          event.status ?? (event.failed ? "Falhou" : "Concluído"), event.detail || "—", event.reply_id || "—"
+          event.status ? "HTTP " + event.status : (event.failed ? "Falhou" : "Concluído")
         ]) row.insertCell().textContent = value;
+        const detail = row.insertCell(), action = row.insertCell();
+        if (event.status === 422 && !event.reply_id && event.operation === "Chatbot_CreateReply") {
+          const info = document.createElement("details"), title = document.createElement("summary");
+          title.textContent = "Pedido rejeitado · Ver motivo";
+          const list = document.createElement("ul");
+          for (const reason of (event.detail || "Sem detalhe registado").split(" · ")) {
+            const item = document.createElement("li");
+            item.textContent = reason;
+            list.append(item);
+          }
+          info.append(title, list, "O pedido foi rejeitado antes da criação da resposta. O texto não foi guardado.");
+          detail.append(info);
+        } else detail.textContent = event.detail || "—";
+        if (event.reply_id) {
+          const open = document.createElement("button");
+          open.type = "button";
+          open.textContent = "Ver mensagem · " + event.reply_id.slice(0, 8);
+          open.title = event.reply_id;
+          open.addEventListener("click", () => loadConversation(event.reply_id, true, open));
+          action.append(open);
+        } else action.textContent = "—";
         return row;
       }));
-      byId("diagnostic-status").textContent = data.events.length ? "" : "Sem eventos para este filtro.";
+      byId("diagnostic-status").textContent = (eventReply ? "Pedido " + eventReply.slice(0, 8) + " · " : "") +
+        (data.events.length ? data.events.length + " eventos" : "Sem eventos para este filtro.");
     } catch {
       if (sequence === loadSequence) byId("diagnostic-status").textContent = "Não foi possível carregar o histórico.";
     }
@@ -356,6 +428,7 @@
   });
   byId("logout").addEventListener("click", logout);
   function changeFilters() {
+    eventReply = null;
     offset = 0;
     clearConversation();
     loadDiagnostics();

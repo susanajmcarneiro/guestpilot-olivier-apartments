@@ -24,6 +24,32 @@ UTC_TIMESTAMP_SCHEMA = {
 }
 
 
+FIELD_ERRORS = {
+    ("apt_id", "string_too_short"): "apt_id must be 1–200 characters after trimming.",
+    ("n_guests", "greater_than_equal"): "n_guests must be an integer >= 1.",
+    ("Messages", "too_short"): "Messages must contain at least 1 item.",
+    ("sender", "literal_error"): "sender must be G (guest) or H (host).",
+    ("n_children", "greater_than_equal"): "n_children must be an integer >= 0.",
+    ("photos_base64", "too_long"): "Maximum 30 photos per request.",
+}
+
+
+def api_validation_message(error):
+    field = error["loc"][-1] if error["loc"] else None
+    kind = error["type"]
+    cause = error.get("ctx", {}).get("error")
+    if hasattr(cause, "submitted_index"):
+        return (f"Messages[{cause.submitted_index}] is latest after sent_at ordering. "
+                "Expected sender G (guest), got H (host).")
+    if field == "n_guests" and kind == "value_error":
+        return FIELD_ERRORS["n_guests", "greater_than_equal"]
+    if field in ("conversation_id", "booking_id", "apt_id", "message_id") and kind in (
+        "string_too_short", "string_too_long"
+    ):
+        return f"{field} must be 1–200 characters after trimming."
+    return FIELD_ERRORS.get((field, kind), error["msg"].removeprefix("Value error, "))
+
+
 def configured_reply_body_limit():
     setting = os.getenv("GUESTPILOT_REPLY_BODY_MIB")
     if setting is None:

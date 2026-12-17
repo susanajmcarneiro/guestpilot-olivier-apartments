@@ -19,7 +19,7 @@ from app import operations
 from app.pms_database import database
 from app.pms_openapi import convert_openapi
 from app.pms_validation import (
-    ExportRoute, UTC_TIMESTAMP_SCHEMA, configured_reply_body_limit, finite_json_number, reject_json_constant,
+    ExportRoute, UTC_TIMESTAMP_SCHEMA, api_validation_message, configured_reply_body_limit, finite_json_number, reject_json_constant,
     require_utc_timestamp, unique_json_object,
 )
 from app.reply_context import Id
@@ -63,10 +63,11 @@ async def http_error(request, exc):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
-    request.state.operation_detail = operations.validation_detail(exc.errors())
+    errors = exc.errors()
+    request.state.operation_detail = operations.validation_detail(errors)
     return JSONResponse(status_code=422, content={"detail": [
-        {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
-        for error in exc.errors()
+        {"loc": error["loc"], "msg": api_validation_message(error), "type": error["type"]}
+        for error in errors
     ]})
 
 
@@ -147,7 +148,7 @@ class ImportResponse(BaseModel):
 @router.post(
     "/SetLodgingUnits", operation_id="SetLodgingUnits",
     summary="Replace lodging units", openapi_extra=AUTH_HEADER,
-    description="Send the full list of lodging units. Units left out are removed.",
+    description="Send the full list of lodging units. Units left out are removed. Maximum JSON body size: 8 MiB (HTTP 413 if exceeded).",
 )
 def save_lodging_units(payload: list[LodgingUnit]) -> ImportResponse:
     snapshot = {}

@@ -35,7 +35,7 @@ from app.reply_context import (
 )
 from app.operations import ERROR_DETAILS, prune_events, record_event
 from app.pms_database import load_lodging_unit, remove_booking_snapshot
-from app.pms_validation import ExportRoute, UTC_TIMESTAMP_SCHEMA, require_utc_timestamp
+from app.pms_validation import ExportRoute, FIELD_ERRORS, UTC_TIMESTAMP_SCHEMA, require_utc_timestamp
 from app.reply_database import ReplyStore
 from reply_generator import reply_shutdown
 
@@ -78,7 +78,7 @@ class ConversationMessage(BaseModel):
         description="Message send time in ISO 8601. Include seconds and Z or a UTC offset such as +01:00.",
         json_schema_extra={"pattern": SENT_AT_PATTERN, "examples": ["2027-01-02T14:30:00Z"]},
     )
-    text: str | None = Field(default=None, description="Message text. No fixed character limit.")
+    text: str | None = Field(default=None, description="The latest guest message needs at least 1 non-whitespace character or a photo. No fixed text limit.")
     photo_base64: SkipJsonSchema[Photo | None] = None
     photos_base64: list[Photo] | None = Field(default=None, max_length=MAX_PHOTOS)
 
@@ -131,6 +131,12 @@ class Reservation(BaseModel):
     additional_information: dict
 
 
+class LatestHostMessage(ValueError):
+    def __init__(self, submitted_index):
+        self.submitted_index = submitted_index
+        super().__init__("The latest message must be from the guest (G)")
+
+
 class CreateReplyRequest(BaseModel):
     model_config = ConfigDict(extra="allow", json_schema_extra={
         "examples": [{"Messages": [{"message_id": "M101", "sender": "G", "sent_at": "2027-01-02T14:30:00Z",
@@ -140,7 +146,7 @@ class CreateReplyRequest(BaseModel):
     n_children: int | None = Field(default=None, ge=0)
     messages: list[ConversationMessage] = Field(
         alias="Messages", min_length=1,
-        description="Use unique message IDs. Timestamped messages are sorted oldest first. "
+        description="At least 1 message, no fixed maximum count. Use unique message IDs (1–200 characters). Timestamped messages are sorted oldest first. "
                     "Messages without timestamps stay in place, and equal timestamps keep their submitted order. "
                     "The last message after sorting must be from the guest and contain text or a photo.",
     )
@@ -150,11 +156,12 @@ class CreateReplyRequest(BaseModel):
         # Keep undated messages in their submitted slots.
         dated = sorted((message for message in self.messages if message.sent_at is not None),
                        key=lambda message: (message.sent_at, message._fraction_tail))
+        submitted = self.messages
         dated_messages = iter(dated)
         self.messages = [next(dated_messages) if message.sent_at is not None else message
                          for message in self.messages]
         if self.messages[-1].sender != "G":
-            raise ValueError("The latest message must be from the guest (G)")
+            raise LatestHostMessage(next(i for i, msg in enumerate(submitted) if msg is self.messages[-1]))
         if len({str(message.message_id) for message in self.messages}) != len(self.messages):
             raise ValueError("Message identifiers must be unique in the thread")
         return self
@@ -442,12 +449,41 @@ AUTH_HEADER = {"parameters": [{
 }]}
 
 
+REPLY_VALIDATION_EXAMPLE = {"detail": [
+    {"loc": ["query", "apt_id"], "type": "string_too_short",
+     "msg": FIELD_ERRORS["apt_id", "string_too_short"]},
+    {"loc": ["query", "n_guests"], "type": "greater_than_equal",
+     "msg": FIELD_ERRORS["n_guests", "greater_than_equal"]},
+    {"loc": ["body", "Messages"], "type": "too_short", "msg": FIELD_ERRORS["Messages", "too_short"]},
+]}
+
+
 @jobs_router.post(
     "/api/v1/Chatbot_CreateReply", operation_id="Chatbot_CreateReply",
     status_code=202, response_model=ReplyResult,
-    response_model_exclude_none=True, dependencies=AUTH, openapi_extra=AUTH_HEADER,
+    response_model_exclude_none=True, dependencies=AUTH,
+    openapi_extra={
+        **AUTH_HEADER,
+        "responses": {"422": {"content": {"application/json": {"example": REPLY_VALIDATION_EXAMPLE}}}},
+    },
     summary="Create a reply",
-    description="Send the conversation and get a reply ID. Check back for the reply or receive it by callback.",
+    description="""Returns **202** with a reply ID. Poll for the result or receive it by callback.
+
+**Request limits**
+
+- Supply each required query parameter once. IDs: 1–200 characters after trimming.
+  apt_id must match an imported PropertyCode. n_guests ≥ 1 (integer). Optional n_children: 0 to n_guests.
+- arrival and departure: UTC timestamps ending in Z. Departure must be later than arrival.
+- Messages: at least 1, no fixed maximum count. Unique message_id (1–200 characters), sender G or H.
+  Sort sent_at oldest first, keeping equal times stable and undated messages in their original slots.
+  The latest message must be from G with at least 1 non-whitespace character or a photo.
+  No separate text length cap.
+- Up to 30 JPEG, PNG or WebP photos per request, standard Base64. Maximum 10 MiB and 32 megapixels
+  per photo, 20 MiB decoded in total. JSON body including Base64: 32 MiB by default,
+  configurable via reply_body_limit_mib. Oversized bodies return 413.
+
+**422**: read detail[].loc for the field, msg for the explanation and type for the code.
+Array positions start at 0. For a request-wide error, detail can be a string.""",
 )
 def submit_reply(
     payload: CreateReplyRequest,
@@ -455,8 +491,8 @@ def submit_reply(
     response: Response,
     conversation_id: Annotated[Id, Query()],
     booking_id: Annotated[Id, Query()],
-    apt_id: Annotated[Id, Query()],
-    n_guests: Annotated[int, Field(ge=1), BeforeValidator(require_integer), Query()],
+    apt_id: Annotated[Id, Query(description="Imported PropertyCode, 1–200 characters after trimming.")],
+    n_guests: Annotated[int, Field(ge=1), BeforeValidator(require_integer), Query(description="At least 1 guest.")],
     arrival: Annotated[QueryDate, Query()],
     departure: Annotated[QueryDate, Query()],
 ):

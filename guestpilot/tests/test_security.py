@@ -190,6 +190,53 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(listing["items"][0]["preview"], messages[0]["text"])
                 self.assertEqual(listing["summary"], {"generated": 1, "delivered": 1, "failed": 0})
 
+    async def test_readable_validation_and_private_diagnostics(self):
+        dashboard = "synthetic-dashboard-token-for-testing"
+        auth = f"Bearer {TOKEN}"
+        with patch.dict(QUERY, apt_id=" ", n_guests=0):
+            status, body = await exchange(REPLY, [b'{"Messages":[]}'], auth)
+        self.assertEqual(status, 422)
+        errors = json.loads(body)["detail"]
+        content = app.openapi()["paths"][REPLY]["post"]["responses"]["422"]["content"]["application/json"]
+        self.assertIn("schema", content)
+        self.assertCountEqual(errors, content["example"]["detail"])
+        by_field = {".".join(e["loc"]): e for e in errors}
+        for field, kind, hint in [
+            ("query.apt_id", "string_too_short", "1–200 characters"),
+            ("query.n_guests", "greater_than_equal", "integer >= 1"),
+            ("body.Messages", "too_short", "at least 1 item"),
+        ]:
+            self.assertEqual(by_field[field]["type"], kind)
+            self.assertIn(hint, by_field[field]["msg"])
+        messages = [
+            dict(message_id="secret-host", text="private", sender="H", sent_at="2027-01-02T15:00:00Z"),
+            dict(message_id="guest", text="private", sender="G", sent_at="2027-01-02T14:00:00Z"),
+        ]
+        status, body = await exchange(REPLY, [json.dumps({"Messages": messages}).encode()], auth)
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(body)["detail"][0]["msg"],
+                         "Messages[0] is latest after sent_at ordering. Expected sender G (guest), got H (host).")
+        with patch.dict(os.environ, GUESTPILOT_DASHBOARD_TOKEN=dashboard):
+            status, body = await exchange("/ops/events", [b""], f"Bearer {dashboard}", method="GET")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"secret-host", body)
+        self.assertNotIn(b"private", body)
+        self.assertIn("Messages[0] é do anfitrião", json.loads(body)["events"][0]["detail"])
+
+    def test_swagger_limits(self):
+        from app.pms_api import openapi_30, addon_version
+        for spec in (openapi_30(), app.openapi()):
+            self.assertEqual(spec["info"]["version"], addon_version())
+            operation = spec["paths"][REPLY]["post"]
+            params = {p["name"]: p["schema"] for p in operation["parameters"]}
+            self.assertEqual(params["apt_id"]["minLength"], 1)
+            self.assertEqual(params["apt_id"]["maxLength"], 200)
+            self.assertEqual(params["n_guests"]["minimum"], 1)
+            messages = spec["components"]["schemas"]["CreateReplyRequest"]["properties"]["Messages"]
+            self.assertEqual(messages["minItems"], 1)
+            self.assertNotIn("maxItems", messages)
+            self.assertIn("1 non-whitespace character or a photo", operation["description"])
+
     async def test_reply_contract(self):
         guest = {"message_id": "g", "sender": "G", "text": "Olá"}
         host = {"message_id": "h", "sender": "H", "text": "Boa tarde"}
@@ -248,6 +295,9 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
         operations.record_event("Callback", "test", 204, reply_id=ids[0])
         operations.record_event("API", "chatbot_GetReply", 200, reply_id=ids[1])
         operations.record_event("Callback", "test", 500, True, reply_id=ids[2])
+        from uuid import UUID
+        events = json.loads(operations.events(failures=False, reply_id=UUID(ids[0])).body)
+        self.assertEqual([event["reply_id"] for event in events["events"]], [ids[0]])
         data = json.loads(operations.conversations(request).body)
         self.assertEqual(data["summary"], {"generated": 3, "delivered": 1, "failed": 1})
         rows = {item["reply_id"]: item for item in data["items"]}
