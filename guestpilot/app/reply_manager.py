@@ -467,23 +467,56 @@ REPLY_VALIDATION_EXAMPLE = {"detail": [
         "responses": {"422": {"content": {"application/json": {"example": REPLY_VALIDATION_EXAMPLE}}}},
     },
     summary="Create a reply",
-    description="""Returns **202** with a reply ID. Poll for the result or receive it by callback.
+    description="""**202 Accepted** · Use the reply ID to poll for the result or receive it by callback.
+
+**Reservation**
+
+- **Apartment** · `apt_id` must match an imported `PropertyCode`.
+- **Guests** · `n_guests` ≥ 1. Optional `n_children` from 0 to `n_guests`.
+- **Stay** · UTC timestamps. Departure must follow arrival.
+
+**Messages**
+
+- **Required** · At least one message with a unique `message_id` and `sender` (G or H).
+- **Order** · GuestPilot orders dated messages oldest first. Undated messages stay in place.
+- **Latest** · Guest (G) with at least 1 non-whitespace character or a photo.
+
+**Photos**
+
+- **Formats** · JPEG, PNG or WebP. Up to 30 photos per request.
+- **Size** · 10 MiB and 32 megapixels per photo. 20 MiB decoded in total.
 
 **Request limits**
 
-- Supply each required query parameter once. IDs: 1–200 characters after trimming.
-  apt_id must match an imported PropertyCode. n_guests ≥ 1 (integer). Optional n_children: 0 to n_guests.
-- arrival and departure: UTC timestamps ending in Z. Departure must be later than arrival.
-- Messages: at least 1, no fixed maximum count. Unique message_id (1–200 characters), sender G or H.
-  Sort sent_at oldest first, keeping equal times stable and undated messages in their original slots.
-  The latest message must be from G with at least 1 non-whitespace character or a photo.
-  No separate text length cap.
-- Up to 30 JPEG, PNG or WebP photos per request, standard Base64. Maximum 10 MiB and 32 megapixels
-  per photo, 20 MiB decoded in total. JSON body including Base64: 32 MiB by default,
-  configurable via reply_body_limit_mib. Oversized bodies return 413.
+- **JSON body** · 32 MiB by default, including Base64. Configurable via `reply_body_limit_mib`.
 
-**422**: read detail[].loc for the field, msg for the explanation and type for the code.
-Array positions start at 0. For a request-wide error, detail can be a string.""",
+**Errors**
+
+- **413** · Body, decoded image size or resolution exceeds the limit.
+- **422** · Invalid fields, conversation or attachment. Read `detail`.
+
+<details>
+<summary>Technical details · parameters and timestamps</summary>
+
+- Send **each query parameter once**: `conversation_id`, `booking_id`, `apt_id`, `n_guests`, `arrival`, `departure`.
+- **IDs** · Strings, 1–200 characters after trimming. **Counts** · Integers. Send `n_children` in the body.
+- **Stay** · ISO 8601 with seconds and UTC Z, e.g. `2027-01-02T14:30:00Z`. Fractional seconds optional.
+- **Messages** · No fixed message count or text length cap. Unique string `message_id` per thread, 1–200 characters after trimming. G = guest, H = host.
+- **sent_at** · Optional ISO 8601 with seconds and Z or ±HH:MM, e.g. `2027-01-02T15:40:00.1234567+01:00`.
+- **Ordering** · Compare instants including fractional digits beyond microseconds. Ties keep submitted order. Missing or null times keep their original slots. Without timestamps, use submitted order.
+
+</details>
+
+<details>
+<summary>Technical details · photo encoding and errors</summary>
+
+- **Attachments** · `photos_base64` array per message. Legacy `photo_base64` string also accepted. Both count towards the request limits.
+- **Encoding** · Standard Base64 without data URL prefixes. Maximum 13,981,016 encoded characters per photo. 20 MiB decoded uses about 26.7 MiB before JSON and text.
+- **JSON** · Use unique keys and finite numbers. Send `Content-Type: application/json` and bearer authentication.
+- **422 detail** · A string for a request-wide error, or a list of issues. Each issue includes `loc` (field path), `msg` (explanation) and `type` (code). Array indices start at zero in the submitted order.
+- **404** · Apartment has not been imported.
+
+</details>""",
 )
 def submit_reply(
     payload: CreateReplyRequest,

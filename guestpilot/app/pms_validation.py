@@ -9,6 +9,7 @@ from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
 from app.operations import clean_label, request_labels
+from app.rejection_context import project
 from app.reply_context import bearer, require_pms_token
 
 
@@ -91,6 +92,8 @@ class ExportRequest(Request):
         value = await self.decode_body()
         if hasattr(self.state, "reply_labels"):
             self.state.reply_labels.update(request_labels(value))
+            if isinstance(value, dict):
+                self.state.submitted_messages = project(value.get("Messages"))
         return value
 
     async def decode_body(self):

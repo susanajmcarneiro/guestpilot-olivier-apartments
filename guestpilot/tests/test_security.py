@@ -115,6 +115,69 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await post(REPLY, [payload], f"Bearer {TOKEN}", len(payload)), (202, 1))
 
 
+    async def test_follow_up_context_at_model_boundary(self):
+        from types import SimpleNamespace
+        import reply_generator
+
+        stamp = "2027-01-02T14:00:00Z"
+        messages = [
+            {"message_id": "1", "sender": "H", "sent_at": stamp,
+             "text": "Hi Patti! We can offer early check-in from 1 PM for €30, subject to availability. "
+                     "Please request it at least 48 hours in advance."},
+            {"message_id": "2", "sender": "G", "sent_at": stamp,
+             "text": "That's great news, thank you Sandra. I will reach out closer to our arrival."},
+            {"message_id": "3", "sender": "G", "sent_at": stamp,
+             "text": "We would love to check in prior to 1pm if that would be possible."},
+            {"message_id": "4", "sender": "G", "sent_at": stamp,
+             "text": "Sorry about that, what I meant to ask for is after 1pm 😀 thank you. Patti"},
+        ]
+        # Capture the serialized CLI input after validation, persistence and worker reload.
+        calls = []
+
+        def capture(command, **kwargs):
+            context = json.loads(kwargs["input"])
+            calls.append(context)
+            return SimpleNamespace(returncode=0, stdout="PASS" if "reply" in context else "Thanks for clarifying!")
+
+        auth = f"Bearer {TOKEN}"
+        with patch.object(reply_generator, "require_chatgpt_login"), \
+             patch.object(reply_generator, "run_codex_process", side_effect=capture):
+            async with app.router.lifespan_context(app):
+                await post(UNITS, [json.dumps([UNIT]).encode()], auth)
+                for tied in (True, False):
+                    submitted = messages
+                    if not tied:
+                        # Two guest messages fall within the same second. Undated slots stay fixed.
+                        submitted = [messages[3] | {"sent_at": "2027-01-02T15:00:00.900+01:00"},
+                                     messages[1] | {"sent_at": None}, messages[2],
+                                     messages[0] | {"sent_at": "2027-01-02T13:59:59Z"}]
+                    calls.clear()
+                    status, raw = await exchange(REPLY, [json.dumps({"Messages": submitted}).encode()], auth)
+                    self.assertEqual(status, 202)
+                    job = json.loads(raw)
+                    self.assertEqual(job["reply_to_message_id"], "4")
+                    async with asyncio.timeout(10):
+                        while True:
+                            _, data = await exchange("/api/v1/chatbot_GetReply/" + job["reply_id"], [b""],
+                                                     auth, method="GET")
+                            if json.loads(data)["status"] in ("completed", "failed"):
+                                break
+                            await asyncio.sleep(.05)
+                    self.assertEqual(json.loads(data)["status"], "completed")
+                    request, check = calls
+                    history = request["messages"]
+                    self.assertEqual(check["messages"], history)
+                    self.assertEqual([m["body"] for m in history], [m["text"] for m in messages])
+                    self.assertEqual([m["sender"] for m in history], ["staff", "guest", "guest", "guest"])
+                    times = [m.get("sent_at") for m in history]
+                    if tied:
+                        self.assertEqual(times, ["2027-01-02T14:00:00+00:00"] * 4)
+                    else:
+                        self.assertEqual(times, ["2027-01-02T13:59:59+00:00", None,
+                                                 "2027-01-02T14:00:00+00:00", "2027-01-02T14:00:00.900000+00:00"])
+                    stored = app.state.reply_jobs.store.get_conversation(job["reply_id"])
+                    self.assertEqual([m["sent_at"] for m in json.loads(stored[2])], times)
+
     async def test_outsystems_round_trip(self):
         import requests
         from threading import Event
@@ -256,6 +319,127 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operations.request_labels({"Messages": [{"sender": "G", "sender_name": "Ana"}]}),
                          {"guest_name": "Ana"})
 
+    async def rejection(self, expected, raw, *, key=TOKEN, size=None):
+        token = "test-dashboard-token-never-record-123"
+        self.enterContext(patch.dict(os.environ, GUESTPILOT_DASHBOARD_TOKEN=token))
+        status, _ = await exchange(REPLY, [raw], f"Bearer {key}", size)
+        self.assertEqual(status, expected)
+        auth = f"Bearer {token}"
+        status, data = await exchange("/ops/events", [b""], auth, method="GET")
+        self.assertEqual(status, 200)
+        event = json.loads(data)["events"][0]
+        self.assertNotIn("submission", event)
+        path = f"/ops/rejections/{event['id']}"
+        self.assertEqual((await exchange(path, [b""], f"Bearer {TOKEN}", method="GET"))[0], 401)
+        status, data = await exchange(path, [b""], auth, method="GET")
+        self.assertEqual(status, 200)
+        return json.loads(data)
+
+    async def test_rejection_original_order_and_timestamp_precision(self):
+        await post(UNITS, [json.dumps([UNIT | {"PropertyName": "Baixa"}]).encode()], f"Bearer {TOKEN}")
+        messages = [
+            dict(message_id="h", sender="H", sent_at="2027-01-02T15:00:00.0000002+01:00", text="  Yes.  "),
+            dict(message_id="g", sender="G", sent_at="2027-01-02T14:00:00.0000001Z", text="Arrival?"),
+        ]
+        for sequence in (messages, messages[::-1]):
+            data = await self.rejection(422, json.dumps({"Messages": sequence, "GuestName": "Ana"}).encode())
+            self.assertEqual(data["latest_host_index"], sequence.index(messages[0]))
+            self.assertEqual(data["apartment_name"], "Baixa")
+            self.assertEqual(data["guest_name"], "Ana")
+            self.assertEqual(data["conversation_id"], QUERY["conversation_id"])
+            for index, row in enumerate(data["submission"]["messages"]):
+                self.assertEqual(row, dict(sequence[index], index=index, photo_count=0))
+
+    async def test_rejection_query_errors_and_empty_array(self):
+        payload = {"Messages": [{"message_id": "m", "sender": "G", "text": "Hi"}]}
+        for params in ({"apt_id": " "}, {"apt_id": "a" * 201}, {"n_guests": 0}, {"n_guests": "two"}, {}):
+            with patch.dict(QUERY, params):
+                if not params:
+                    del QUERY["apt_id"]
+                data = await self.rejection(422, json.dumps(payload).encode())
+                self.assertEqual(data["submission"]["messages"][0]["text"], "Hi")
+                self.assertEqual(data["conversation_id"], QUERY["conversation_id"])
+                self.assertEqual("apt_id" in data, "n_guests" in params)
+        data = await self.rejection(422, b'{"Messages":[]}')
+        self.assertEqual(data["submission"], {"count": 0, "messages": []})
+
+    async def test_rejection_unavailable_and_oversize(self):
+        data = await self.rejection(422, b'{"Messages":[{"text":"sensitive')
+        self.assertIsNone(data["submission"])
+        self.assertNotIn("sensitive", str(data))
+        data = await self.rejection(413, b'{"Messages":[]}', size=BODY_LIMITS["Chatbot_CreateReply"] + 1)
+        self.assertIsNone(data["submission"])
+        data = await self.rejection(401, b'{"Messages":[]}', key="wrong")
+        self.assertIsNone(data["submission"])
+        self.assertNotIn("apt_id", data)
+
+    async def test_rejection_photo_limit_after_decoding(self):
+        from app import operations
+        await post(UNITS, [json.dumps([UNIT]).encode()], f"Bearer {TOKEN}")
+        data = {"Messages": [{"message_id": "m", "sender": "G", "text": "No snapshot",
+                              "photos_base64": ["QUJD"]}]}
+        with patch("app.reply_manager.MAX_TOTAL_PHOTO_BYTES", 1):
+            async with app.router.lifespan_context(app):
+                result = await self.rejection(413, json.dumps(data).encode())
+        self.assertIsNone(result["submission"])
+        with operations.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rejected_context").fetchone()[0], 0)
+
+    def test_rejection_event_cap_and_expired_detail(self):
+        from fastapi import HTTPException
+        from app import operations, rejection_context
+        fields = rejection_context.project([{"sender": "H", "text": "Example"}])
+        with patch.object(operations, "MAX_EVENTS", 1):
+            operations.record_event("API", "Chatbot_CreateReply", 422, True, submitted=fields)
+            operations.record_event("API", "Chatbot_CreateReply", 422, True, submitted=fields)
+        with operations.connection() as db:
+            ids = db.execute("SELECT event_id FROM rejected_context").fetchall()
+            self.assertEqual(len(ids), 1)
+            db.execute("UPDATE events SET at=0")
+        with self.assertRaises(HTTPException) as expired:
+            operations.rejected_request(ids[0][0])
+        self.assertEqual(expired.exception.status_code, 404)
+
+    async def test_rejection_photos_and_redaction(self):
+        from app import operations
+        raw = BytesIO()
+        Image.new("RGB", (240, 200), "blue").save(raw, format="PNG")
+        photo = base64.b64encode(raw.getvalue()).decode()
+        messages = [
+            dict(message_id="a", sender="H", text='Photo <a href="https://test.invalid/a?sig=private-url">view</a>',
+                 photos_base64=[photo, "invalid-image"], password="not-retained"),
+            dict(message_id="b", sender="H", text="Hello\nAuthorization: Bearer secret-value\npassword: private-pass\n" + TOKEN),
+        ]
+        data = await self.rejection(422, json.dumps({"Messages": messages, "api_key": "unknown-extra"}).encode())
+        first, last = data["submission"]["messages"]
+        self.assertEqual(first["photo_count"], 2)
+        self.assertEqual(len(first["previews"]), 1)
+        with Image.open(BytesIO(base64.b64decode(first["previews"][0]))) as small:
+            self.assertEqual(small.format, "JPEG")
+            self.assertLessEqual(max(small.size), 160)
+        self.assertIn("Hello", last["text"])
+        with operations.connection() as db:
+            saved = str(db.execute("SELECT * FROM events").fetchall()) + str(db.execute("SELECT * FROM rejected_context").fetchall())
+        for secret in (photo, TOKEN, "test.invalid", "private-url", "secret-value", "private-pass",
+                       "not-retained", "unknown-extra", "invalid-image"):
+            self.assertNotIn(secret, saved)
+
+    def test_rejection_storage_bounds_and_expiry(self):
+        from app import operations, rejection_context as context
+        projected = context.project([{"sender": "H", "text": "last"}] * (context.MAX_MESSAGES + 2))
+        snapshot = context.snapshot(projected)
+        self.assertLessEqual(len(snapshot), context.MAX_SNAPSHOT)
+        self.assertEqual(json.loads(snapshot)["messages"][-1]["index"], context.MAX_MESSAGES + 1)
+        with patch.object(context, "MAX_STORAGE", len(snapshot)):
+            for _ in range(2):
+                operations.record_event("API", "Chatbot_CreateReply", 422, True, submitted=projected)
+        with operations.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rejected_context").fetchone()[0], 1)
+            db.execute("UPDATE events SET at=0")
+        operations.prune_events()
+        with operations.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rejected_context").fetchone()[0], 0)
+
     def test_terminal_failures_and_rejections(self):
         from app import operations
         from app.reply_database import ReplyStore
@@ -359,7 +543,11 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
             messages = spec["components"]["schemas"]["CreateReplyRequest"]["properties"]["Messages"]
             self.assertEqual(messages["minItems"], 1)
             self.assertNotIn("maxItems", messages)
-            self.assertIn("1 non-whitespace character or a photo", operation["description"])
+            description = operation["description"]
+            self.assertIn("1 non-whitespace character or a photo", description)
+            self.assertEqual(description.count("<details>"), 2)
+            for section in ("Reservation", "Messages", "Photos", "Request limits", "Errors"):
+                self.assertIn(f"**{section}**", description)
 
     async def test_reply_contract(self):
         guest = {"message_id": "g", "sender": "G", "text": "Olá"}

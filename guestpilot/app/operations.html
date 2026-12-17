@@ -85,11 +85,19 @@
   .failure-card strong { color: #962d24; }
   .reference, .reason { grid-column: 1 / -1; font-size: .88rem; line-height: 1.45; }
   .reason { color: #8e2b23; }
-  .rejection { background: white; border: 1px solid #e8cdc6; border-radius: .55rem; padding: .9rem; overflow-wrap: anywhere; }
-  .rejection summary { display: grid; gap: .45rem; }
-  .rejection .badge { justify-self: start; }
-  .rejection[open] { background: #fff9f7; }
-  .rejection p { margin-bottom: 0; }
+  .rejection { border-color: #e8cdc6; }
+  #rejected { width: min(42rem, 87vw); max-height: 83vh; border: 0; border-radius: .8rem; color: inherit; overflow-wrap: anywhere; }
+  #rejected::backdrop { background: #10251fcc; }
+  #rejected header { position: sticky; top: -1rem; padding: 1rem 0 .6rem; background: white; }
+  #rejected h2 { margin: 0; }
+  #submitted { list-style: none; padding: 0; }
+  #submitted li { padding: .9rem; margin-bottom: .7rem; border-radius: .5rem; background: #f3f4f4; }
+  #submitted .guest { background: #edf5f0; border-left: .25rem solid #458464; }
+  #submitted .host { background: #edf1f8; border-left: .25rem solid #55749a; }
+  #submitted .final { outline: 2px solid #bc6726; outline-offset: 1px; }
+  #submitted .badge { display: inline-block; margin: .25rem; }
+  #submitted p { white-space: pre-wrap; margin: .35rem 0; }
+  #submitted img { max-width: 100%; margin-right: .4rem; border-radius: .45rem; }
   #conversation-meta { white-space: pre-line; }
 </style>
 <main>
@@ -147,6 +155,22 @@
         </section>
       </article>
     </div>
+    <dialog id="rejected" aria-labelledby="rejected-header">
+      <header>
+        <h2 id="rejected-header"></h2>
+        <button id="close-rejected" type="button" autofocus>Fechar</button>
+      </header>
+      <p class="muted" id="rejected-meta"></p>
+      <p class="error" id="rejected-error"></p>
+      <details id="rejected-info">
+        <summary>Detalhes técnicos</summary>
+        <p class="prose" id="rejected-tech"></p>
+      </details>
+      <h3>Conversa enviada pelo OutSystems</h3>
+      <p class="muted" id="rejected-note"></p>
+      <button id="jump-final" type="button">Ir para a última mensagem ↓</button>
+      <ol id="submitted"></ol>
+    </dialog>
     <details id="diagnostics">
       <summary>Diagnóstico técnico</summary>
       <p class="muted">Até 200 eventos por consulta. O histórico guarda até 7 dias ou 10 000 eventos.</p>
@@ -184,30 +208,130 @@
   function requested(item) {
     return "Pedido em " + localTime.format(item.created_at * 1000);
   }
+  function rejectionTitle(item) {
+    return identity(item) || (item.conversation_id ? "Conversa " + item.conversation_id : "Pedido #" + item.event_id);
+  }
+  function explanation(item) {
+    if (item.latest_host_index != null) {
+      return "Após ordenar por data, a mensagem " + (item.latest_host_index + 1) +
+        " é a mais recente e foi enviada pelo anfitrião. A última mensagem deve ser do hóspede.";
+    }
+    return item.reason.split(" · ").map(reason => reason.replace(/^(body|query)[^:]*: /, "")).join(" · ");
+  }
   function rejectionRow(item) {
-    const row = document.createElement("li"), panel = document.createElement("details");
-    const summary = document.createElement("summary"), technical = document.createElement("p");
-    panel.className = "rejection";
+    const row = document.createElement("li"), button = document.createElement("button");
+    button.type = "button";
+    button.className = "conversation rejection";
     const fields = [
-      ["strong", "", identity(item) || "Pedido sem identificação"],
-      ["span", "badge failed", "Pedido rejeitado"],
+      ["strong", "", rejectionTitle(item)],
       ["time", "muted", requested(item)],
-      ["span", "reference muted", item.conversation_id ? "Conversa " + item.conversation_id : ""],
-      ["span", "reason", item.reason],
-      ["span", "muted", "Detalhes técnicos ▾"]
+      ["span", "badge failed", "Pedido rejeitado"],
+      ["span", "reference muted", (item.conversation_id && identity(item) ? "Conversa " + item.conversation_id + " · " : "") + "Pedido #" + item.event_id],
+      ["span", "reason", explanation(item)],
+      ["span", "reference", "Inspecionar pedido →"]
     ];
     for (const [tag, style, value] of fields) {
-      if (!value) continue;
       const field = document.createElement(tag);
       field.className = style;
       field.textContent = value;
-      summary.append(field);
+      button.append(field);
     }
-    technical.textContent = "Chatbot_CreateReply · HTTP " + item.http_status + " · Evento " + item.event_id;
-    panel.append(summary, technical);
-    row.append(panel);
+    button.addEventListener("click", () => inspectRejection(item));
+    row.append(button);
     return row;
   }
+  let rejectionSequence = 0;
+  function resetRejection() {
+    rejectionSequence++;
+    byId("submitted").replaceChildren();
+    byId("rejected-header").textContent = "";
+    byId("rejected-meta").textContent = "";
+    byId("rejected-error").textContent = "";
+    byId("rejected-tech").replaceChildren();
+    byId("rejected-info").open = false;
+    byId("rejected-info").hidden = true;
+    byId("rejected-note").textContent = "";
+    byId("jump-final").hidden = true;
+  }
+  function submittedMessage(message, data) {
+    const item = document.createElement("li");
+    const final = message.index === data.submission.count - 1;
+    const latest = message.index === data.latest_host_index;
+    const role = message.sender === "G" ? "Hóspede" : message.sender === "H" ? "Anfitrião" : "Remetente inválido";
+    item.className = (message.sender === "H" ? "host" : message.sender === "G" ? "guest" : "unknown") +
+      (final ? " final" : "");
+    const heading = document.createElement("strong");
+    heading.textContent = (message.index + 1) + " · " + role + (message.sender != null ? " (" + message.sender + ")" : "");
+    item.append(heading);
+    for (const label of [final && "Última na lista enviada", latest && "Mais recente pela data · origem do erro"]) {
+      if (!label) continue;
+      const tag = document.createElement("span");
+      tag.className = "badge failed";
+      tag.textContent = label;
+      item.append(tag);
+    }
+    const meta = document.createElement("p");
+    meta.className = "muted";
+    meta.textContent = (message.message_id != null ? "ID " + message.message_id + " · " : "") +
+      (Object.hasOwn(message, "sent_at") ? "sent_at: " + (message.sent_at ?? "null") : "Sem data indicada");
+    item.append(meta);
+    const text = document.createElement("p");
+    text.textContent = message.invalid ? "Formato de mensagem inválido." : message.text ?? "Sem texto";
+    item.append(text);
+    if (message.truncated) item.append("Dados parciais · limite de tamanho");
+    if (message.photo_count) {
+      const photos = document.createElement("p");
+      photos.textContent = "Fotografias anexadas: " + message.photo_count;
+      if ((message.previews?.length || 0) < message.photo_count) photos.append(" · Pré-visualização limitada");
+      item.append(photos);
+      for (const jpeg of message.previews || []) {
+        const image = document.createElement("img");
+        image.alt = "Miniatura da fotografia anexada";
+        image.src = "data:image/jpeg;base64," + jpeg;
+        item.append(image);
+      }
+    }
+    return item;
+  }
+  async function inspectRejection(item) {
+    resetRejection();
+    const sequence = rejectionSequence, dialog = byId("rejected");
+    byId("rejected-header").textContent = "A abrir pedido…";
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    try {
+      const response = await authenticatedFetch("ops/rejections/" + encodeURIComponent(item.event_id));
+      if (sequence !== rejectionSequence) return;
+      if (response.status === 401) { unauthorized(); return; }
+      if (!response.ok && response.status !== 404) throw new Error();
+      const data = response.status === 404 ? item : await response.json();
+      if (sequence !== rejectionSequence) return;
+      byId("rejected-header").textContent = rejectionTitle(data);
+      byId("rejected-meta").textContent = [requested(data) + " (Lisboa)", "Pedido #" + data.event_id,
+        data.conversation_id && "Conversa " + data.conversation_id].filter(Boolean).join(" · ");
+      byId("rejected-error").textContent = "Pedido rejeitado · " + explanation(data);
+      byId("rejected-info").hidden = false;
+      byId("rejected-tech").textContent = "Chatbot_CreateReply · HTTP " + data.http_status + "\n" + data.reason;
+      const note = byId("rejected-note"), submission = data.submission;
+      if (!submission) {
+        note.textContent = [401, 403, 413].includes(data.http_status)
+          ? "O conteúdo deste pedido não foi guardado."
+          : "Sem histórico disponível. O pedido pode ser anterior ao registo, ter formato inválido ou ter atingido o limite de armazenamento.";
+        return;
+      }
+      if (!submission.count) { note.textContent = "A lista foi enviada vazia."; return; }
+      const missing = submission.count - submission.messages.length;
+      note.textContent = "Ordem original · " + submission.count + " mensagem(ns). Dados sensíveis podem estar ocultos." +
+        (missing ? " Histórico parcial. Mensagens omitidas por limite de espaço: " + missing + "." : "");
+      byId("submitted").replaceChildren(...submission.messages.map(message => submittedMessage(message, data)));
+      byId("jump-final").hidden = submission.count < 2;
+    } catch {
+      if (sequence === rejectionSequence) byId("rejected-header").textContent = "Pedido indisponível ou expirado.";
+    }
+  }
+  byId("close-rejected").addEventListener("click", () => byId("rejected").close());
+  byId("rejected").addEventListener("close", resetRejection);
+  byId("jump-final").addEventListener("click", () => byId("submitted").lastElementChild?.scrollIntoView({block: "end"}));
   function requestTitle(item) {
     return "Conversa " + (item.conversation_id ?? "sem identificação") + " · Pedido " + item.reply_id.slice(0, 8);
   }
@@ -390,6 +514,8 @@
     byId("status").textContent = "Token do painel inválido.";
   }
   function logout() {
+    if (byId("rejected").open) byId("rejected").close();
+    resetRejection();
     loadSequence++;
     listSequence++;
     clearConversation();
@@ -450,18 +576,7 @@
           event.status ? "HTTP " + event.status : (event.failed ? "Falhou" : "Concluído")
         ]) row.insertCell().textContent = value;
         const detail = row.insertCell(), action = row.insertCell();
-        if (event.status === 422 && !event.reply_id && event.operation === "Chatbot_CreateReply") {
-          const info = document.createElement("details"), title = document.createElement("summary");
-          title.textContent = "Pedido rejeitado · Ver motivo";
-          const list = document.createElement("ul");
-          for (const reason of (event.detail || "Sem detalhe registado").split(" · ")) {
-            const item = document.createElement("li");
-            item.textContent = reason;
-            list.append(item);
-          }
-          info.append(title, list, "O pedido foi rejeitado antes da criação da resposta. O texto não foi guardado.");
-          detail.append(info);
-        } else detail.textContent = event.detail || "—";
+        detail.textContent = event.detail || "—";
         if (identity(event) || event.conversation_id) {
           const context = document.createElement("p");
           context.textContent = [identity(event), event.conversation_id && "Conversa " + event.conversation_id]
@@ -474,6 +589,13 @@
           open.textContent = "Ver mensagem · " + event.reply_id.slice(0, 8);
           open.title = event.reply_id;
           open.addEventListener("click", () => loadConversation(event.reply_id, true, open));
+          action.append(open);
+        } else if (event.failed && event.operation === "Chatbot_CreateReply" && event.kind === "API") {
+          const open = document.createElement("button");
+          open.type = "button";
+          open.textContent = "Inspecionar pedido #" + event.id;
+          open.addEventListener("click", () => inspectRejection({...event, event_id: event.id, http_status: event.status,
+            reason: event.detail || "Sem detalhe registado", created_at: event.at}));
           action.append(open);
         } else action.textContent = "—";
         return row;

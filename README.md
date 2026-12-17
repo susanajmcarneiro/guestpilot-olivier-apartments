@@ -88,7 +88,15 @@ Em **Conversas e respostas**, abre uma conversa para veres as mensagens do hósp
 
 Escolhe as últimas 24 horas ou os últimos 7 dias. Clica em **Falhas** para ver os pedidos rejeitados, as falhas de geração e as falhas finais de envio. Cada tentativa de envio fica no **Diagnóstico técnico**, sem aumentar o total se o envio acabar por ter sucesso. **Enviadas ao OutSystems** indica confirmação por callback. O envio ao hóspede é uma etapa separada.
 
-Os novos pedidos mostram o código do apartamento e os nomes fornecidos explicitamente. Para pedidos rejeitados após autenticação, o painel guarda apenas identificadores e nomes disponíveis, a hora e o motivo técnico. O histórico de diagnóstico guarda até 10 000 eventos durante um máximo de sete dias.
+### Inspecionar pedidos rejeitados
+
+- Abre **Falhas → Inspecionar pedido** ou usa o mesmo botão no diagnóstico técnico.
+- A lista conserva a ordem e as datas enviadas. O destaque final indica a última posição da lista. Se a validação identificar um anfitrião como autor da mensagem mais recente, o painel assinala também essa posição.
+- **Privacidade** · Só o detalhe autenticado mostra a conversa. O painel oculta ligações, credenciais reconhecidas e contactos detetados. A filtragem automática não garante a remoção de todos os dados pessoais. Não envies credenciais nas mensagens.
+- **Anexos** · Até quatro miniaturas JPEG por pedido, com 160 píxeis de lado máximo. Só se processam imagens locais até 512 KiB de Base64, 2 megapíxeis e 4096 píxeis por lado. As restantes contam como anexos sem miniatura.
+- **Limites do diagnóstico** · Até 1000 mensagens, 65 536 caracteres por texto e 512 KiB por pedido. O painel indica omissões e conserva a posição final. Estes limites não restringem a API.
+- **Retenção** · Até sete dias ou 10 000 eventos. As conversas rejeitadas ocupam até 32 MiB no total. Ao atingir o limite, as mais antigas deixam de estar disponíveis.
+- **Sem histórico** · Pedidos anteriores à atualização, JSON ilegível, falhas de autenticação e erros HTTP 413 não têm uma conversa recuperável.
 
 Consulta o [guia de atualização do painel no Mac](DASHBOARD.md) para publicar uma interface assinada sem reconstruir a imagem.
 

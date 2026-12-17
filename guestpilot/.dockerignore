@@ -10,6 +10,7 @@
 !app/ha_start.py
 !app/dashboard_assets.py
 !app/operations.py
+!app/rejection_context.py
 !app/operations.html
 !app/pms_api.py
 !app/pms_database.py

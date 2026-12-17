@@ -65,6 +65,12 @@ async def http_error(request, exc):
 async def validation_error(request, exc):
     errors = exc.errors()
     request.state.operation_detail = operations.validation_detail(errors)
+    if hasattr(request.state, "reply_labels"):
+        for error in errors:
+            cause = error.get("ctx", {}).get("error")
+            if hasattr(cause, "submitted_index"):
+                request.state.reply_labels["latest_host_index"] = cause.submitted_index
+                break
     return JSONResponse(status_code=422, content={"detail": [
         {"loc": error["loc"], "msg": api_validation_message(error), "type": error["type"]}
         for error in errors

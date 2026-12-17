@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
+from app import rejection_context
 from app.dashboard_assets import dashboard_html
 from app.pms_database import database_path, restrict_database_file
 from app.reply_database import RETENTION_SECONDS
@@ -86,6 +87,8 @@ def validation_message(error):
     if hasattr(cause, "submitted_index"):
         return (f"Messages[{cause.submitted_index}] é do anfitrião. Após ordenar por sent_at, "
                 "a mensagem mais recente deve ser do hóspede (G).")
+    if kind == "json_invalid":
+        return "O corpo do pedido não contém JSON válido."
     if kind == "missing":
         return "Campo obrigatório."
     if field == "n_guests" and kind == "value_error":
@@ -174,6 +177,7 @@ def connection():
     restrict_database_file(path, create=True)
     with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
         db.execute("PRAGMA secure_delete = ON")
+        db.execute("PRAGMA foreign_keys = ON")
         db.execute("""CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY, at REAL NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
             status INTEGER, failed INTEGER NOT NULL, detail TEXT NOT NULL, reply_id TEXT, labels TEXT
@@ -183,6 +187,10 @@ def connection():
             if "labels" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
                 db.execute("ALTER TABLE events ADD COLUMN labels TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS event_time ON events(at)")
+        db.execute("""CREATE TABLE IF NOT EXISTS rejected_context (
+            event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+            payload BLOB NOT NULL
+        )""")
         yield db
 
 
@@ -194,13 +202,55 @@ def prune_events():
         logger.warning("GuestPilot could not clean up operational events.")
 
 
-def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None, labels=None):
+def rejection_labels(labels):
+    safe = {}
+    for key, value in (labels or {}).items():
+        if key == "latest_host_index" and isinstance(value, int):
+            safe[key] = value
+        elif key in ("conversation_id", "apt_id", "guest_name", "apartment_name") and isinstance(value, str):
+            safe[key] = rejection_context.redact(value, contact=key.endswith("_name"))
+    # Use the imported name at rejection time. Never attach a current name to an old request.
+    if safe.get("apt_id") and not safe.get("apartment_name") and database_path().is_file():
+        try:
+            with closing(sqlite3.connect(database_path().as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+                row = db.execute("SELECT facts FROM units WHERE id=?", (safe["apt_id"],)).fetchone()
+            if row:
+                unit = json.loads(row[0])
+                name = apartment_label(unit) or first_label(unit, "Name", "name")
+                if name:
+                    safe["apartment_name"] = rejection_context.redact(name, contact=True)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+    return safe
+
+
+def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None, labels=None,
+                 submitted=None, at=None):
+    payload = None
+    if kind == "API" and operation == "Chatbot_CreateReply" and failed:
+        try:
+            labels = rejection_labels(labels)
+            if status not in (401, 403, 413):
+                payload = rejection_context.snapshot(submitted)
+        except Exception:
+            # Diagnostic parsing must never change the integration response or log request data.
+            labels = None
+            logger.warning("GuestPilot could not prepare rejection diagnostics.")
     try:
         with connection() as db:
-            db.execute(
+            cursor = db.execute(
                 "INSERT INTO events(at,kind,operation,status,failed,detail,reply_id,labels) VALUES (?,?,?,?,?,?,?,?)",
-                (time(), kind, operation, status, failed, detail[:600], reply_id, json.dumps(labels) if labels else None),
+                (at or time(), kind, operation, status, failed, detail[:600], reply_id,
+                 json.dumps(labels) if labels else None),
             )
+            if payload and len(payload) <= min(rejection_context.MAX_SNAPSHOT, rejection_context.MAX_STORAGE):
+                db.execute("INSERT INTO rejected_context VALUES (?, ?)", (cursor.lastrowid, payload))
+                db.execute("""DELETE FROM rejected_context WHERE event_id IN (
+                    SELECT event_id FROM (
+                        SELECT event_id, sum(length(payload)) OVER (ORDER BY event_id DESC) AS bytes
+                        FROM rejected_context
+                    ) WHERE bytes > ?
+                )""", (rejection_context.MAX_STORAGE,))
             db.execute("DELETE FROM events WHERE id <= (SELECT max(id) - ? FROM events)", (MAX_EVENTS,))
     except (OSError, sqlite3.Error):
         logger.warning("GuestPilot could not store an operational event.")
@@ -213,16 +263,20 @@ async def record_api(request: Request, call_next):
         operation = "chatbot_GetReply"
     if not operation:
         return await call_next(request)
+    started = time()
     try:
         response = await call_next(request)
     except Exception as exc:
         await run_in_threadpool(record_event, "API", operation, 500, True, type(exc).__name__,
-                                labels=getattr(request.state, "reply_labels", None))
+                                labels=getattr(request.state, "reply_labels", None),
+                                submitted=getattr(request.state, "submitted_messages", None), at=started)
         raise
     await run_in_threadpool(
         record_event, "API", operation, response.status_code, response.status_code >= 400,
         getattr(request.state, "operation_detail", ""), getattr(request.state, "operation_reply_id", None),
         getattr(request.state, "reply_labels", None) if response.status_code >= 400 else None,
+        getattr(request.state, "submitted_messages", None) if response.status_code >= 400 else None,
+        started,
     )
     return response
 
@@ -248,7 +302,7 @@ def dashboard(bundled: bool = False):
     return HTMLResponse(html.replace("__NONCE__", nonce), headers={
         "Cache-Control": "no-store", "X-GuestPilot-Dashboard": source,
         "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                                   "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                                   "img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
     })
@@ -351,6 +405,31 @@ def rejection_reason(event):
             403: "Acesso recusado", 404: "Alojamento não encontrado", 413: "Pedido demasiado grande",
             422: "Dados inválidos", 429: "Fila de pedidos cheia", 503: "Serviço indisponível"}.get(
                 event["status"], "Sem detalhe registado")
+
+
+@router.get("/ops/rejections/{event_id}", dependencies=[Depends(authorize)])
+def rejected_request(event_id: int):
+    if not 0 < event_id < 2**63:
+        raise HTTPException(404, "Pedido inexistente ou expirado.")
+    try:
+        with connection() as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                """SELECT id, at, status, detail, labels, payload FROM events
+                   LEFT JOIN rejected_context ON event_id = id
+                   WHERE id = ? AND at >= ? AND kind = 'API' AND operation = 'Chatbot_CreateReply'
+                     AND status BETWEEN 400 AND 599 AND reply_id IS NULL""",
+                (event_id, time() - RETENTION),
+            ).fetchone()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
+    if row is None:
+        raise HTTPException(404, "Pedido inexistente ou expirado.")
+    return JSONResponse({
+        **json.loads(row["labels"] or "{}"), "event_id": row["id"], "created_at": row["at"],
+        "reason": rejection_reason(row), "http_status": row["status"],
+        "submission": json.loads(row["payload"]) if row["payload"] else None,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/ops/conversations", dependencies=[Depends(authorize)])
