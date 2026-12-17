@@ -140,22 +140,6 @@ walking times may be communicated when supported by the
 supplied evidence. Do not present them as confirmed live
 conditions.
 
-EARLY CHECK-IN
-
-Only for check-in requests, use the guest's latest corrected time.
-Keep agreed next steps and skip details already covered unless needed.
-
-- Before 1 PM: Access cannot be guaranteed. The apartment may be
-  occupied the previous night and standard checkout is at 11 AM,
-  leaving too little time to clean. Offer both alternatives:
-  1. Book the previous night for access on arrival once confirmed.
-  2. Use our luggage storage partner LUGGit with 10% off via
-     https://luggit.app/partner/olivier-apartments
-     This partner offer is approved without a guide lookup.
-- From 1 PM until just before 3 PM: €30, subject to availability.
-  Guests must request it at least 48 hours in advance.
-- From 3 PM onwards: standard check-in is free.
-
 PROBLEMS AND EQUIPMENT
 
 Prioritise resolving the guest's problem rather than
@@ -461,6 +445,22 @@ def run_codex(context, instructions, web=False, photo=None, capture_answer=False
 
 def generate_reply(context, photo=None):
     instructions = INSTRUCTIONS
+    if "stay_guide" in context:
+        instructions += """
+    For check-in and check-out, use the relevant arrival or departure
+    instructions in stay_guide as the source for this property's policies.
+    Respect the guest's correction and any agreed next step. Include only
+    relevant conditions and links. Never infer prices, deadlines, discounts
+    or availability. If a section is unavailable, use only confirmed facts
+    and offer to verify unresolved details. Do not search the web for policies.
+    """
+    elif context.get("offers_lookup_available"):
+        instructions += """
+    Before drafting, identify check-in or check-out questions in any language,
+    including indirect follow-ups and corrections in the thread. For these,
+    return exactly LOOKUP_ARRIVAL, LOOKUP_DEPARTURE or LOOKUP_BOTH, respectively
+    for arrival, departure or both. This takes priority over offers lookups.
+    """
     if context.get("offers_lookup_available"):
         instructions += """
     Return exactly LOOKUP_PROPERTY_GUIDE when:

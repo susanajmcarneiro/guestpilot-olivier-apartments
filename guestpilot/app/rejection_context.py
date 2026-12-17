@@ -108,7 +108,15 @@ def snapshot(projected):
                     value = "[formato inválido]"
                 row[name] = value
             if candidates:
-                row["previews"] = [image for s in candidates if (image := thumbnail(s))]
+                row["previews"] = []
+                for candidate in candidates:
+                    try:
+                        image = thumbnail(candidate)
+                    except Exception:
+                        # A faulty image decoder must not discard the entire submitted thread.
+                        continue
+                    if image:
+                        row["previews"].append(image)
         size = len(json.dumps(row, ensure_ascii=False).encode()) + 2
         if size > remaining:
             if messages:

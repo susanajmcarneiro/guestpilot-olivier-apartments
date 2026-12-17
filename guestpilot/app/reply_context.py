@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 
-from recommendation_offers import official, read_offers
+from recommendation_offers import official, read_offers, read_stay_section
 from apartment_equipment import collect_appliance_context
 from apartment_spreadsheet import find_apartment_facts
 from apartment_guides import find_passages
@@ -102,6 +102,22 @@ def require_pms_token(
         )
 
 
+STAY_LOOKUPS = {
+    "LOOKUP_ARRIVAL": ("arrival",),
+    "LOOKUP_DEPARTURE": ("departure",),
+    "LOOKUP_BOTH": ("arrival", "departure"),
+}
+
+
+def add_stay_guide(context, guide_url, sections, notes):
+    context["stay_guide"] = {}
+    for section in sections:
+        page = read_stay_section(guide_url, section)
+        context["stay_guide"][section] = page
+        label = "chegada" if section == "arrival" else "saída"
+        notes.append(f"Guia de {label} consultado." if page else f"Guia de {label} indisponível.")
+
+
 def build_reply(
     request: ReplyRequest,
     *,
@@ -161,7 +177,20 @@ def build_reply(
     try:
         guide_url = context["apartment"].pop("property_guide", "")
         context["offers_lookup_available"] = True
+        # Explicit requests can use the guide on the first pass. The existing
+        # model routing pass handles other languages and context-only follow-ups.
+        latest = request.messages[-1].text
+        sections = [key for key, pattern in (("arrival", r"\bcheck[\s‑–-]*in\b"),
+                                             ("departure", r"\bcheck[\s‑–-]*out\b"))
+                    if re.search(pattern, latest, re.I)]
+        if sections:
+            add_stay_guide(context, guide_url, sections, notes)
         reply = generate_reply(context, photo=photo)
+        if not sections and reply.strip() in STAY_LOOKUPS:
+            add_stay_guide(context, guide_url, STAY_LOOKUPS[reply.strip()], notes)
+            reply = generate_reply(context, photo=photo)
+        if reply.strip() in STAY_LOOKUPS:
+            raise ReplyError("Unresolved property guide lookup.")
         del context["offers_lookup_available"]
         if reply.strip() == "LOOKUP_PROPERTY_GUIDE":
             offers = ""

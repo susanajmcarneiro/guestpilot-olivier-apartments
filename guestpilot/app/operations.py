@@ -230,12 +230,18 @@ def record_event(kind, operation, status=None, failed=False, detail="", reply_id
     if kind == "API" and operation == "Chatbot_CreateReply" and failed:
         try:
             labels = rejection_labels(labels)
-            if status not in (401, 403, 413):
-                payload = rejection_context.snapshot(submitted)
         except Exception:
-            # Diagnostic parsing must never change the integration response or log request data.
-            labels = None
-            logger.warning("GuestPilot could not prepare rejection diagnostics.")
+            labels = {}
+            logger.warning("GuestPilot could not prepare rejection labels.")
+        if status not in (401, 403, 413):
+            labels["history_state"] = "no_list"
+            if submitted is not None:
+                try:
+                    payload = rejection_context.snapshot(submitted)
+                    labels["history_state"] = "saved" if payload else "failed"
+                except Exception:
+                    labels["history_state"] = "failed"
+                    logger.warning("GuestPilot could not prepare rejection history.")
     try:
         with connection() as db:
             cursor = db.execute(
@@ -407,6 +413,18 @@ def rejection_reason(event):
                 event["status"], "Sem detalhe registado")
 
 
+def unavailable_history(status, state):
+    if status in (401, 403):
+        return "O pedido não foi autorizado. A conversa não foi guardada."
+    if status == 413:
+        return "O pedido excedeu os limites de tamanho. A conversa não foi guardada."
+    return {
+        "no_list": "Não foi possível ler uma lista de mensagens neste pedido.",
+        "failed": "Ocorreu um erro ao guardar a conversa.",
+        "saved": "A conversa foi removida para respeitar o limite de armazenamento.",
+    }.get(state, "Este registo contém o erro, mas não inclui uma cópia da conversa enviada.")
+
+
 @router.get("/ops/rejections/{event_id}", dependencies=[Depends(authorize)])
 def rejected_request(event_id: int):
     if not 0 < event_id < 2**63:
@@ -425,10 +443,13 @@ def rejected_request(event_id: int):
         raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
     if row is None:
         raise HTTPException(404, "Pedido inexistente ou expirado.")
+    labels = json.loads(row["labels"] or "{}")
+    state = labels.pop("history_state", None)
     return JSONResponse({
-        **json.loads(row["labels"] or "{}"), "event_id": row["id"], "created_at": row["at"],
+        **labels, "event_id": row["id"], "created_at": row["at"],
         "reason": rejection_reason(row), "http_status": row["status"],
         "submission": json.loads(row["payload"]) if row["payload"] else None,
+        "history_note": None if row["payload"] else unavailable_history(row["status"], state),
     }, headers={"Cache-Control": "no-store"})
 
 

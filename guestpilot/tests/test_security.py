@@ -178,6 +178,81 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                     stored = app.state.reply_jobs.store.get_conversation(job["reply_id"])
                     self.assertEqual([m["sent_at"] for m in json.loads(stored[2])], times)
 
+    def test_guide_sections_follow_imported_property(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        import recommendation_offers as guides
+
+        base = "https://olivier.outsystemscloud.com/PropertyGuide/PageContent"
+        exported = base + "?l=EN&m=8&p=LxAug"
+        arrival = base + "?l=EN&s=&p=LxAug&m=2&b=0"
+        departure = base + "?p=LxAug&l=EN&m=99"  # discovered, not a configured menu number
+        page = MagicMock()
+        root = page.locator.return_value
+        heading = root.get_by_text.return_value.first
+        heading.is_visible.return_value = True
+        links = [{"label": "Bags", "url": "https://partner.example/bags"}]
+        root.locator.return_value.evaluate_all.return_value = links
+
+        def navigate(url, **kwargs):
+            page.url = url
+            root.inner_text.return_value = {
+                exported: "Offers", arrival: "Arrival Instructions: Early access costs €17.",
+                departure: "Departure Instructions: Check out by noon.",
+            }[url]
+            return MagicMock(ok=True)
+
+        page.goto.side_effect = navigate
+        with patch.object(guides, "guide_browser", return_value=nullcontext(page)) as browser:
+            for bad in (None, "", base, base + "?p=A&p=B", "https://[", "https://other.invalid/?p=test"):
+                self.assertIsNone(guides.read_stay_section(bad, "arrival"))
+            browser.assert_not_called()
+            for section, link, expected in [("arrival", arrival, "€17"), ("departure", departure, "noon")]:
+                heading.evaluate.return_value = link
+                result = guides.read_stay_section(exported, section)
+                self.assertEqual(result["url"], link)
+                self.assertEqual(result["links"], links)
+                self.assertIn(expected, result["text"])
+                self.assertEqual(page.goto.call_args_list[-2].args[0], exported)
+                self.assertTrue(root.get_by_text.call_args.args[0].match(section + " Instructions"))
+            for link in (arrival.replace("LxAug", "Other"), "https://other.invalid/?p=LxAug"):
+                heading.evaluate.return_value = link
+                self.assertIsNone(guides.read_stay_section(exported, "arrival"))
+                self.assertEqual(page.goto.call_args.args[0], exported)
+            page.goto.side_effect = OSError("offline")
+            self.assertIsNone(guides.read_stay_section(exported, "arrival"))
+
+    def test_guide_routing_and_follow_ups(self):
+        from unittest.mock import Mock
+        import reply_generator
+        url = "https://olivier.outsystemscloud.com/PropertyGuide/PageContent?l=EN&m=8&p=LxAug"
+        booking = ({"apt_id": "LxAug5"}, UNIT | {"PropertyCode": "LxAug5", "PropertyGuide": url})
+        for text, routing, sections in [
+            ("Can we check in early?", None, ["arrival"]),
+            ("Can we have a late check-out?", None, ["departure"]),
+            ("What are check-in and checkout times?", None, ["arrival", "departure"]),
+            ("Sorry, I meant after 1 pm.", "LOOKUP_ARRIVAL", ["arrival"]),
+            ("Podemos sair mais tarde?", "LOOKUP_DEPARTURE", ["departure"]),
+            ("Thanks!", None, []),
+        ]:
+            with self.subTest(text=text):
+                request = reply_context.ReplyRequest(conversation_id="test", reservation_id="id", messages=[
+                    {"sender": "staff", "text": "Let us know when you are ready to request early check-in."},
+                    {"sender": "guest", "text": text},
+                ])
+                lookup = Mock(side_effect=lambda url, section: {"text": "Dynamic " + section})
+                with patch.object(reply_context, "read_stay_section", lookup), \
+                     patch.object(reply_context, "verify_reply_language", return_value=[]), \
+                     patch.object(reply_generator, "run_codex", side_effect=([routing] if routing else []) + ["OK"]) as model:
+                    result = reply_context.build_reply(request, booking=booking)
+                self.assertEqual(result.reply, "OK")
+                self.assertEqual([call.args for call in lookup.call_args_list], [(url, s) for s in sections])
+                context, instructions = model.call_args.args
+                self.assertEqual(context.get("stay_guide", {}), {s: {"text": "Dynamic " + s} for s in sections})
+                self.assertNotIn("€30", instructions)
+                self.assertNotIn("luggit.app", instructions)
+                self.assertEqual(context["messages"][-1]["body"], text)
+
     async def test_outsystems_round_trip(self):
         import requests
         from threading import Event
@@ -423,6 +498,24 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
         for secret in (photo, TOKEN, "test.invalid", "private-url", "secret-value", "private-pass",
                        "not-retained", "unknown-extra", "invalid-image"):
             self.assertNotIn(secret, saved)
+
+    def test_history_explains_legacy_and_evicted_snapshots(self):
+        from app import operations, rejection_context
+        with operations.connection() as db:
+            db.execute("""INSERT INTO events(id,at,kind,operation,status,failed,detail)
+                         VALUES(26,unixepoch(),'API','Chatbot_CreateReply',422,1,
+                         'Última mensagem tem de ser do hóspede')""")
+        old = json.loads(operations.rejected_request(26).body)
+        self.assertIsNone(old["submission"])
+        self.assertIn("não inclui uma cópia", old["history_note"])
+        projected = rejection_context.project([{"sender": "H", "text": "Test", "photo_base64": "bad"}])
+        with patch.object(rejection_context, "thumbnail", side_effect=RuntimeError):
+            operations.record_event("API", "Chatbot_CreateReply", 422, True, submitted=projected)
+        new = json.loads(operations.rejected_request(27).body)
+        self.assertEqual(new["submission"]["messages"][0]["text"], "Test")
+        with operations.connection() as db:
+            db.execute("DELETE FROM rejected_context WHERE event_id=27")
+        self.assertIn("armazenamento", json.loads(operations.rejected_request(27).body)["history_note"])
 
     def test_rejection_storage_bounds_and_expiry(self):
         from app import operations, rejection_context as context

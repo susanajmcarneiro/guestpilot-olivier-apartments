@@ -214,6 +214,7 @@
       ["span", "reason", explanation(item)]
     ];
     for (const [tag, style, value] of fields) {
+      if (style === "reference muted" && !identity(item) && !item.conversation_id) continue;
       const field = document.createElement(tag);
       field.className = style;
       field.textContent = value;
@@ -319,7 +320,8 @@
         } else {
           const note = document.createElement("p");
           note.className = "muted";
-          note.textContent = submission ? "A lista foi enviada vazia." : "Sem histórico disponível.";
+          note.textContent = submission ? "A lista foi enviada vazia." :
+            (data.history_note || "Este registo não inclui uma cópia da conversa enviada.");
           section.append(note);
         }
         if (!diagnostic) {
