@@ -1,0 +1,251 @@
+"""Operational events and a read-only dashboard separate from the PMS API."""
+
+import json
+import logging
+import os
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+from secrets import compare_digest, token_urlsafe
+from time import time
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.concurrency import run_in_threadpool
+
+from app.pms_database import database_path, restrict_database_file
+from app.reply_database import RETENTION_SECONDS
+
+logger = logging.getLogger(__name__)
+RETENTION = RETENTION_SECONDS
+MAX_EVENTS = 10000
+router = APIRouter(include_in_schema=False)
+bearer = HTTPBearer(auto_error=False)
+
+ENDPOINTS = {
+    ("POST", "/api/v1/SetLodgingUnits"): "SetLodgingUnits",
+    ("POST", "/api/v1/Chatbot_CreateReply"): "Chatbot_CreateReply",
+    ("GET", "/health"): "Health",
+}
+KNOWN_FIELDS = frozenset("""
+body query path header Messages message_id sender sent_at text photos_base64 photo_base64 n_children
+conversation_id booking_id apt_id n_guests arrival departure reply_id PropertyCode CheckInHour CheckOutHour
+Parking_IsAvailableFrom Parking_IsAvailableTo Address AddressApt PostCode BedroomsNr LicenseNr MinCheckOutHour
+MaxCheckInHour Parking_NeedsReservation Parking_DailyCost MapLink PropertyGuide
+""".split())
+ERROR_DETAILS = {
+    "Os dados contêm uma chave JSON repetida.": "Chave JSON repetida",
+    "Os dados contêm um valor JSON inválido.": "Valor JSON inválido",
+    "Codificação JSON inválida.": "Codificação JSON inválida",
+    "Request body exceeds the allowed size.": "Pedido acima do limite de tamanho",
+    "Identificador repetido no lote.": "Código de alojamento repetido no lote",
+    "Unidade por carregar.": "Alojamento ainda não importado",
+    "Set APP_TOKEN on the reply service.": "Token da API por configurar",
+    "Base de dados indisponível.": "Base de dados indisponível",
+    "Send at most 30 photos per reply request.": "Mais de 30 fotos",
+    "Photos must contain standard base64 image data.": "Base64 inválido",
+    "Choose a readable JPEG, PNG or WebP photo.": "Imagem ilegível ou formato inválido",
+    "Photos must total at most 20 MiB per reply request.": "Fotos acima do limite total",
+    "Choose a photo smaller than 10 MiB.": "Foto acima do limite individual",
+    "Choose a photo under 32 megapixels.": "Foto acima do limite de resolução",
+    "The final guest message needs text or an uploaded photo.": "Última mensagem sem texto nem foto",
+    "Each required query parameter must be supplied once.": "Parâmetro obrigatório repetido",
+    "departure must be after arrival": "Saída anterior ou igual à chegada",
+    "n_children cannot exceed n_guests": "Número de crianças superior ao total de hóspedes",
+    "Appliance lookup timed out.": "Pesquisa de equipamento excedeu o tempo limite",
+    "Codex took too long to generate a reply.": "Codex excedeu o tempo limite",
+    "Codex could not generate a reply. Please try again.": "Falha na geração ou validação da resposta",
+}
+VALIDATION_MESSAGES = {
+    "Value error, The latest message must be from the guest (G)": "Última mensagem tem de ser do hóspede",
+    "Value error, Message identifiers must be unique in the thread": "Identificador de mensagem repetido",
+    "Value error, Use a UTC timestamp such as 2014-01-01T00:00:00Z.": "Data e hora UTC inválidas",
+    "Value error, Use a date and time with a UTC offset, such as 2027-01-02T14:30:00Z.": "Data e hora sem formato ou fuso válido",
+}
+
+
+def validation_detail(errors):
+    issues = []
+    for error in errors[:8]:
+        location = ".".join(
+            str(part) if isinstance(part, int) or (isinstance(part, str) and part in KNOWN_FIELDS) else "?"
+            for part in error["loc"][:8]
+        )
+        kind = error["type"]
+        message = VALIDATION_MESSAGES.get(error["msg"])
+        issues.append(f"{location}: {message or kind}")
+    return " · ".join(issues)
+
+
+@contextmanager
+def connection():
+    path = database_path().with_name("guestpilot_operations.sqlite3")
+    # Create the history with owner-only permissions before SQLite opens it.
+    restrict_database_file(path, create=True)
+    with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY, at REAL NOT NULL, kind TEXT NOT NULL, operation TEXT NOT NULL,
+            status INTEGER, failed INTEGER NOT NULL, detail TEXT NOT NULL, reply_id TEXT
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS event_time ON events(at)")
+        yield db
+
+
+def prune_events():
+    try:
+        with connection() as db:
+            db.execute("DELETE FROM events WHERE at < ?", (time() - RETENTION,))
+    except (OSError, sqlite3.Error):
+        logger.warning("GuestPilot could not clean up operational events.")
+
+
+def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None):
+    try:
+        with connection() as db:
+            db.execute(
+                "INSERT INTO events(at,kind,operation,status,failed,detail,reply_id) VALUES (?,?,?,?,?,?,?)",
+                (time(), kind, operation, status, failed, detail[:600], reply_id),
+            )
+            db.execute("DELETE FROM events WHERE id <= (SELECT max(id) - ? FROM events)", (MAX_EVENTS,))
+    except (OSError, sqlite3.Error):
+        logger.warning("GuestPilot could not store an operational event.")
+
+
+async def record_api(request: Request, call_next):
+    path = request.scope["path"]
+    operation = ENDPOINTS.get((request.method, path))
+    if request.method == "GET" and re.fullmatch(r"/api/v1/chatbot_GetReply/[^/]+", path):
+        operation = "chatbot_GetReply"
+    if not operation:
+        return await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        await run_in_threadpool(record_event, "API", operation, 500, True, type(exc).__name__)
+        raise
+    await run_in_threadpool(
+        record_event, "API", operation, response.status_code, response.status_code >= 400,
+        getattr(request.state, "operation_detail", ""), getattr(request.state, "operation_reply_id", None),
+    )
+    return response
+
+
+def dashboard_token():
+    token = os.getenv("GUESTPILOT_DASHBOARD_TOKEN", "")
+    if len(token) < 32 or token in (os.getenv("APP_TOKEN"), os.getenv("PMS_CALLBACK_TOKEN")):
+        raise HTTPException(503, "Configure um token exclusivo de pelo menos 32 caracteres.")
+    return token
+
+
+def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
+    token = dashboard_token()
+    if credentials is None or not compare_digest(credentials.credentials.encode(), token.encode()):
+        raise HTTPException(401, "Token do painel inválido.")
+
+
+@router.get("/ops")
+def dashboard():
+    dashboard_token()
+    nonce = token_urlsafe(24)
+    html = Path(__file__).with_name("operations.html").read_text(encoding="utf-8")
+    return HTMLResponse(html.replace("__NONCE__", nonce), headers={
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                                   "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/ops/events", dependencies=[Depends(authorize)])
+def events(window: Literal["24h", "7d"] = "24h", failures: bool = True):
+    cutoff = time() - (86400 if window == "24h" else RETENTION)
+    try:
+        with connection() as db:
+            db.row_factory = sqlite3.Row
+            groups = db.execute(
+                "SELECT kind, status, failed, count(*) AS total FROM events WHERE at >= ? GROUP BY kind, status, failed",
+                (cutoff,),
+            ).fetchall()
+            recent = db.execute(
+                """SELECT at, kind, operation, status, failed, detail, reply_id FROM events
+                   WHERE at >= ? AND (failed = 1 OR ? = 0) ORDER BY id DESC LIMIT 200""",
+                (cutoff, failures),
+            ).fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
+    return JSONResponse({"groups": [dict(row) for row in groups], "events": [dict(row) for row in recent]},
+                        headers={"Cache-Control": "no-store"})
+
+
+def delivery_status(outcome, callback_due):
+    if outcome == 1:
+        return "delivered"
+    if callback_due is not None:
+        return "retrying" if outcome == 0 else "pending"
+    if outcome == 0:
+        return "failed"
+    return "unconfirmed"
+
+
+@router.get("/ops/conversations", dependencies=[Depends(authorize)])
+def conversations(request: Request, window: Literal["24h", "7d"] = "24h",
+                  offset: Annotated[int, Query(ge=0)] = 0, failures: bool = False):
+    cutoff = time() - (86400 if window == "24h" else RETENTION)
+    page_size = 30
+    try:
+        with connection() as db:
+            outcomes = dict(db.execute(
+                """SELECT reply_id, 1 - failed FROM events
+                   WHERE kind = 'Callback' AND reply_id IS NOT NULL AND at >= ? ORDER BY id""",
+                (time() - RETENTION,),
+            ))
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
+    rows, summary = request.app.state.reply_jobs.store.list_conversations(
+        cutoff, offset, page_size + 1, outcomes, failures,
+    )
+    return JSONResponse({
+        "summary": summary,
+        "items": [
+            {"reply_id": reply_id, "status": status, "created_at": created_at,
+             "preview": preview, "delivery": delivery_status(outcome, callback_due)}
+            for reply_id, status, created_at, outcome, callback_due, preview in rows[:page_size]
+        ],
+        "next_offset": offset + page_size if len(rows) > page_size else None,
+    }, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/ops/conversations/{reply_id}", dependencies=[Depends(authorize)])
+def conversation(reply_id: UUID, request: Request):
+    row = request.app.state.reply_jobs.store.get_conversation(str(reply_id))
+    if row is None:
+        raise HTTPException(404, "Conversa inexistente ou expirada.")
+    status, stored_result, messages, callback_due = row
+    try:
+        with connection() as db:
+            db.row_factory = sqlite3.Row
+            recent = db.execute(
+                """SELECT kind, status, detail, at, failed FROM events
+                   WHERE reply_id = ? AND at >= ? AND (failed = 1 OR kind = 'Callback')
+                   ORDER BY id DESC""",
+                (str(reply_id), time() - RETENTION),
+            ).fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
+    outcome = next((1 - event["failed"] for event in recent if event["kind"] == "Callback"), None)
+    result = json.loads(stored_result)
+    return JSONResponse({
+        "reply_id": str(reply_id),
+        "status": status,
+        "delivery": delivery_status(outcome, callback_due),
+        "messages": json.loads(messages) if messages is not None else None,
+        "reply": result.get("reply"),
+        "staff_note": result.get("staff_note"),
+        "error_code": result.get("error_code"),
+        "errors": [dict(event) for event in recent if event["failed"]][:20],
+    }, headers={"Cache-Control": "no-store"})

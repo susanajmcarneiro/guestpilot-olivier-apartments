@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="pt-PT">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operação · GuestPilot</title>
+<style nonce="__NONCE__">
+  :root { color-scheme: light; font-family: system-ui, sans-serif; background: #f5f7f5; color: #172923; }
+  body { margin: 0; }
+  main { max-width: 74rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-bottom: 1rem; border-bottom: 1px solid #d5dfd9; }
+  header strong { font-size: 1.15rem; }
+  h1 { font-size: clamp(1.7rem, 4vw, 2.5rem); letter-spacing: -.035em; margin: 1rem 0 .4rem; }
+  h2 { font-size: 1.2rem; }
+  h3 { font-size: 1rem; }
+  p, label { line-height: 1.5; }
+  form, .controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+  label { display: grid; gap: .25rem; }
+  .checkbox { display: flex; align-items: center; min-height: 2.4rem; }
+  input, select, button { font: inherit; }
+  input:not([type="checkbox"]), select, button { padding: .5rem .7rem; border: 1px solid #879e92; border-radius: .45rem; }
+  button { background: white; color: #204e3f; cursor: pointer; }
+  button.primary { background: #245846; border-color: #245846; color: white; }
+  button:disabled { opacity: .5; cursor: default; }
+  summary { cursor: pointer; }
+  :focus-visible { outline: 3px solid #367e65; outline-offset: 3px; }
+  #summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; padding: 0; margin: 1.25rem 0; }
+  #summary li { list-style: none; background: white; border: 1px solid #dce5df; border-radius: .6rem; padding: clamp(.55rem, 2.2vw, 1rem); }
+  #summary strong { display: block; font-size: 1.6rem; }
+  #workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; margin-top: 1rem; align-items: start; }
+  @media (min-width: 52rem) { #workspace:has(#conversation-detail:not([hidden])) { grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.6fr); } }
+  #conversation-list, #messages { list-style: none; margin: 0; padding: 0; }
+  #conversation-list li + li { margin-top: .5rem; }
+  .conversation { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: .45rem .75rem; text-align: left; width: 100%; padding: .9rem; border-color: #dce5df; color: #172923; }
+  .conversation:hover, .conversation[aria-current="true"] { background: #e8f2ed; border-color: #367e65; }
+  .conversation time, .muted { color: #4a6156; font-size: .9rem; }
+  .preview { grid-column: 1 / -1; line-height: 1.45; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .badge { background: #e9eee9; border-radius: .35rem; padding: .2rem .4rem; font-size: .8rem; }
+  .badge.delivered { color: #164b32; background: #d9eee1; }
+  .badge.failed, .error { color: #8e2b23; background: #f9e9e5; }
+  .error { padding: .65rem .85rem; border-radius: .45rem; }
+  .detail, #diagnostics { padding: 1rem; background: white; border: 1px solid #dce5df; border-radius: .6rem; }
+  .detail header { align-items: start; }
+  .detail header h2 { margin: 0; }
+  .detail header p { margin: .25rem 0 0; }
+  #messages li { padding: .65rem .8rem; margin-block: .5rem; border-inline-start: .2rem solid #458464; background: #edf5f0; border-radius: .35rem; }
+  #messages li.host { border-color: #7d8996; background: #f0f3f6; }
+  #messages p, .prose { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #messages p { margin: .35rem 0 0; }
+  #diagnostics { margin-top: 1.5rem; }
+  #diagnostics summary { font-weight: 650; }
+  .table { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { padding: .65rem .75rem; vertical-align: top; border-bottom: 1px solid #dce5df; }
+  th { background: #eef3ef; white-space: nowrap; }
+  td { overflow-wrap: anywhere; }
+  tr.failed td:nth-child(4) { color: #8e2b23; font-weight: 650; }
+  [hidden] { display: none; }
+</style>
+<main>
+  <header><strong>GuestPilot</strong><button id="logout" type="button" hidden>Sair</button></header>
+  <h1>Conversas e respostas</h1>
+  <form id="login">
+    <label>Token do painel <input id="token" type="password" autocomplete="off" required></label>
+    <button class="primary">Entrar</button>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="dashboard" hidden>
+    <ul id="summary" aria-label="Resumo do período"></ul>
+    <div class="controls">
+      <label>Período <select id="window"><option value="24h">Últimas 24 horas</option><option value="7d">Últimos 7 dias</option></select></label>
+      <label class="checkbox"><input type="checkbox" id="filter"> Só falhas</label>
+      <button id="refresh" type="button">Atualizar</button>
+    </div>
+    <div id="workspace">
+      <section aria-label="Conversas recentes">
+        <p id="conversation-status" class="muted" role="status"></p>
+        <ul id="conversation-list"></ul>
+        <p class="controls" id="pagination" hidden>
+          <button id="previous" type="button" disabled>Anterior</button>
+          <button id="next" type="button" disabled>Seguinte</button>
+        </p>
+      </section>
+      <article id="conversation-detail" class="detail" hidden>
+        <header>
+          <div><h2 id="conversation-title" tabindex="-1">Conversa</h2><p id="conversation-meta" class="muted"></p></div>
+          <button id="close-conversation" type="button">Fechar</button>
+        </header>
+        <section id="conversation-errors" class="error" hidden>
+          <h3>Problemas nesta resposta</h3>
+          <ul id="errors"></ul>
+        </section>
+        <h3>Mensagens</h3>
+        <p id="conversation-empty" hidden>O texto desta conversa não está disponível.</p>
+        <ol id="messages"></ol>
+        <h3>Resposta do GuestPilot</h3>
+        <p id="generated-reply" class="prose"></p>
+        <h3>Notas da equipa</h3>
+        <p id="staff-note" class="prose"></p>
+      </article>
+    </div>
+    <details id="diagnostics">
+      <summary>Diagnóstico técnico</summary>
+      <p class="muted">Até 200 eventos por consulta. O histórico guarda até 7 dias ou 10 000 eventos.</p>
+      <p id="diagnostic-status" role="status"></p>
+      <div class="table" tabindex="0" role="region" aria-label="Eventos recentes">
+        <table>
+          <thead><tr><th>Hora</th><th>Tipo</th><th>Operação</th><th>Resultado</th><th>Detalhe</th><th>ID da resposta</th></tr></thead>
+          <tbody id="results"></tbody>
+        </table>
+      </div>
+    </details>
+  </div>
+</main>
+<script nonce="__NONCE__">
+  const byId = id => document.getElementById(id);
+  const localTime = new Intl.DateTimeFormat("pt-PT", {
+    dateStyle: "short", timeStyle: "medium", timeZone: "Europe/Lisbon"
+  });
+  const statuses = {queued: "Em fila", running: "Em processamento", completed: "Concluída", failed: "Falhou"};
+  const deliveryLabels = {
+    delivered: "Entregue", failed: "Falha na entrega", retrying: "A repetir entrega",
+    pending: "A aguardar entrega", unconfirmed: "Entrega sem confirmação"
+  };
+  const pageSize = 30;
+  let token = "", loadSequence = 0, listSequence = 0, detailSequence = 0, offset = 0;
+  let selectedReply = null;
+  function clearConversation() {
+    detailSequence++;
+    selectedReply = null;
+    byId("conversation-detail").hidden = true;
+    byId("messages").replaceChildren();
+    byId("conversation-meta").textContent = "";
+    byId("generated-reply").textContent = "";
+    byId("staff-note").textContent = "";
+    byId("errors").replaceChildren();
+    byId("conversation-errors").hidden = true;
+    byId("conversation-list").querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
+  }
+  function authenticatedFetch(path) {
+    return fetch(path, {headers: {Authorization: "Bearer " + token}, redirect: "error", cache: "no-store"});
+  }
+  async function loadConversations() {
+    const sequence = ++listSequence;
+    const query = new URLSearchParams({window: byId("window").value, offset, failures: byId("filter").checked});
+    byId("conversation-status").textContent = "A carregar conversas…";
+    byId("previous").disabled = byId("next").disabled = true;
+    try {
+      const response = await authenticatedFetch("ops/conversations?" + query);
+      if (sequence !== listSequence) return;
+      if (response.status === 401) { unauthorized(); return; }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (sequence !== listSequence) return;
+      byId("summary").replaceChildren(...[
+        ["Respostas geradas", data.summary.generated], ["Entregues", data.summary.delivered], ["Falhas", data.summary.failed]
+      ].map(([label, total]) => {
+        const card = document.createElement("li"), number = document.createElement("strong");
+        number.textContent = total;
+        card.append(number, label);
+        return card;
+      }));
+      byId("conversation-list").replaceChildren(...data.items.map(item => {
+        const row = document.createElement("li"), button = document.createElement("button");
+        const date = document.createElement("time"), preview = document.createElement("span");
+        const badge = document.createElement("span");
+        button.className = "conversation";
+        button.type = "button";
+        button.dataset.replyId = item.reply_id;
+        if (item.reply_id === selectedReply) button.setAttribute("aria-current", "true");
+        date.textContent = localTime.format(item.created_at * 1000);
+        preview.className = "preview";
+        preview.textContent = item.preview || "Sem pré-visualização";
+        badge.classList.add("badge", item.status === "failed" ? "failed" : item.delivery);
+        badge.textContent = item.status === "completed" ? deliveryLabels[item.delivery] : statuses[item.status];
+        button.append(date, badge, preview);
+        button.addEventListener("click", () => loadConversation(item.reply_id, true));
+        row.append(button);
+        return row;
+      }));
+      byId("previous").disabled = offset === 0;
+      byId("next").disabled = data.next_offset === null;
+      byId("pagination").hidden = offset === 0 && data.next_offset === null;
+      byId("login").hidden = true;
+      byId("logout").hidden = false;
+      byId("dashboard").hidden = false;
+      byId("status").textContent = "";
+      byId("conversation-status").textContent = data.items.length
+        ? `${offset + 1}–${offset + data.items.length} respostas · hora de Lisboa`
+        : (byId("filter").checked ? "Sem falhas neste período." : "Sem conversas neste período.");
+    } catch {
+      if (sequence === listSequence) byId(byId("dashboard").hidden ? "status" : "conversation-status").textContent
+        = "Não foi possível carregar as conversas.";
+    }
+  }
+  async function loadConversation(replyId, focus = false) {
+    if (replyId !== selectedReply) clearConversation();
+    selectedReply = replyId;
+    const sequence = ++detailSequence;
+    try {
+      const response = await authenticatedFetch("ops/conversations/" + encodeURIComponent(replyId));
+      if (sequence !== detailSequence) return;
+      if (response.status === 401) { unauthorized(); return; }
+      if (response.status === 404) {
+        clearConversation();
+        byId("conversation-status").textContent = "Conversa inexistente ou expirada.";
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (sequence !== detailSequence) return;
+      const state = statuses[data.status] || data.status;
+      byId("conversation-meta").textContent = data.status === "completed" ? deliveryLabels[data.delivery] : state;
+      const errors = data.errors.map(event => {
+        const type = event.kind === "Callback" ? "Entrega ao PMS" : event.kind === "Resposta" ? "Geração" : event.operation;
+        const code = event.status ? " (HTTP " + event.status + ")" : "";
+        return localTime.format(event.at * 1000) + " · " + type + code + (event.detail ? " · " + event.detail : "");
+      });
+      if (!errors.length && data.error_code) errors.push("Falha na geração (HTTP " + data.error_code + ").");
+      byId("errors").replaceChildren(...errors.map(reason => {
+        const item = document.createElement("li");
+        item.textContent = reason;
+        return item;
+      }));
+      byId("conversation-errors").hidden = errors.length === 0;
+      for (const button of byId("conversation-list").querySelectorAll(".conversation")) {
+        if (button.dataset.replyId === replyId) button.setAttribute("aria-current", "true");
+        else button.removeAttribute("aria-current");
+      }
+      byId("conversation-empty").hidden = data.messages !== null;
+      byId("messages").replaceChildren(...(data.messages || []).map(message => {
+        const item = document.createElement("li"), heading = document.createElement("strong");
+        if (message.sender !== "G") item.className = "host";
+        const when = message.sent_at ? " · " + localTime.format(new Date(message.sent_at)) : "";
+        heading.textContent = (message.sender === "G" ? "Hóspede" : "Anfitrião") + when;
+        const text = document.createElement("p");
+        text.textContent = message.text || "";
+        item.append(heading);
+        if (message.text) item.append(text);
+        if (message.photo_count) {
+          const photos = document.createElement("p");
+          photos.textContent = message.photo_count + (message.photo_count === 1 ? " foto enviada" : " fotos enviadas");
+          item.append(photos);
+        }
+        return item;
+      }));
+      byId("generated-reply").textContent = data.reply?.text ?? (data.error_code ? "Falha " + data.error_code : "—");
+      byId("staff-note").textContent = data.staff_note || "—";
+      byId("conversation-detail").hidden = false;
+      if (focus) byId("conversation-title").focus();
+    } catch {
+      if (sequence === detailSequence) byId("conversation-status").textContent = "Não foi possível abrir a conversa.";
+    }
+  }
+  function unauthorized() {
+    logout();
+    byId("status").textContent = "Token do painel inválido.";
+  }
+  function logout() {
+    loadSequence++;
+    listSequence++;
+    clearConversation();
+    offset = 0;
+    byId("conversation-list").replaceChildren();
+    byId("conversation-status").textContent = "";
+    token = "";
+    byId("token").value = "";
+    byId("dashboard").hidden = true;
+    byId("logout").hidden = true;
+    byId("diagnostics").open = false;
+    byId("diagnostic-status").textContent = "";
+    byId("login").hidden = false;
+    byId("results").replaceChildren();
+    byId("summary").replaceChildren();
+    byId("status").textContent = "";
+  }
+  async function loadDiagnostics() {
+    if (!token || !byId("diagnostics").open) return;
+    const sequence = ++loadSequence;
+    const query = new URLSearchParams({window: byId("window").value, failures: byId("filter").checked});
+    byId("diagnostic-status").textContent = "A carregar eventos…";
+    try {
+      const response = await authenticatedFetch("ops/events?" + query);
+      if (sequence !== loadSequence) return;
+      if (response.status === 401) {
+        unauthorized();
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (sequence !== loadSequence) return;
+      byId("results").replaceChildren(...data.events.map(event => {
+        const row = document.createElement("tr");
+        if (event.failed) row.className = "failed";
+        for (const value of [
+          localTime.format(event.at * 1000), event.kind, event.operation,
+          event.status ?? (event.failed ? "Falhou" : "Concluído"), event.detail || "—", event.reply_id || "—"
+        ]) row.insertCell().textContent = value;
+        return row;
+      }));
+      byId("diagnostic-status").textContent = data.events.length ? "" : "Sem eventos para este filtro.";
+    } catch {
+      if (sequence === loadSequence) byId("diagnostic-status").textContent = "Não foi possível carregar o histórico.";
+    }
+  }
+  byId("login").addEventListener("submit", event => {
+    event.preventDefault();
+    token = byId("token").value;
+    byId("token").value = "";
+    byId("status").textContent = "A carregar…";
+    loadConversations();
+  });
+  byId("refresh").addEventListener("click", () => {
+    loadDiagnostics();
+    loadConversations();
+    if (selectedReply) loadConversation(selectedReply);
+  });
+  byId("logout").addEventListener("click", logout);
+  function changeFilters() {
+    offset = 0;
+    clearConversation();
+    loadDiagnostics();
+    loadConversations();
+  }
+  byId("window").addEventListener("change", changeFilters);
+  byId("filter").addEventListener("change", changeFilters);
+  byId("diagnostics").addEventListener("toggle", loadDiagnostics);
+  byId("close-conversation").addEventListener("click", () => {
+    const active = byId("conversation-list").querySelector('[aria-current="true"]');
+    clearConversation();
+    (active || byId("refresh")).focus();
+  });
+  byId("previous").addEventListener("click", () => { offset = Math.max(0, offset - pageSize); loadConversations(); });
+  byId("next").addEventListener("click", () => { offset += pageSize; loadConversations(); });
+</script>
+</html>
