@@ -27,7 +27,12 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
 COPY config.yaml .
 COPY app/ ./app/
-RUN python -c "from pathlib import Path; from app.pms_api import app; Path('app/operations.html').read_text(encoding='utf-8')"
+# Fail the image build if the entry point, API or dashboard was excluded.
+RUN python -c "import os, secrets; from app import ha_start; \
+    from app.pms_api import app, openapi_30; from app.operations import dashboard; \
+    os.environ['GUESTPILOT_DASHBOARD_TOKEN'] = secrets.token_urlsafe(32); \
+    assert b'generated-reply' in dashboard().body; \
+    assert openapi_30()['info']['version'] == app.version"
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/bin/tini", "-e", "143", "--"]

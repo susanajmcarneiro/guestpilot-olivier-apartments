@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import time
@@ -68,6 +69,13 @@ VALIDATION_MESSAGES = {
 }
 
 
+FIELD_ERRORS = {
+    ("query.apt_id", "string_too_short"): "Falta o código do apartamento",
+    ("query.n_guests", "greater_than_equal"): "Indique pelo menos um hóspede",
+    ("body.Messages", "too_short"): "O pedido não contém mensagens",
+}
+
+
 def validation_detail(errors):
     issues = []
     for error in errors[:8]:
@@ -76,7 +84,7 @@ def validation_detail(errors):
             for part in error["loc"][:8]
         )
         kind = error["type"]
-        message = VALIDATION_MESSAGES.get(error["msg"])
+        message = FIELD_ERRORS.get((location, kind), VALIDATION_MESSAGES.get(error["msg"]))
         issues.append(f"{location}: {message or kind}")
     return " · ".join(issues)
 
@@ -182,6 +190,51 @@ def events(window: Literal["24h", "7d"] = "24h", failures: bool = True):
                         headers={"Cache-Control": "no-store"})
 
 
+class AttachmentPreview(HTMLParser):
+    """Show attachment labels without loading remote content or exposing signed URLs."""
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.in_link = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("a", "img") and not self.in_link:
+            if self.parts and not self.parts[-1].endswith((" ", "\n")):
+                self.parts.append(" ")
+            self.parts.append("[Fotografia]" if tag == "img" else "[Anexo]")
+            self.in_link = tag == "a"
+        elif tag == "br":
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.in_link = False
+
+    def handle_data(self, data):
+        if not self.in_link:
+            self.parts.append(data)
+
+
+def display_text(text):
+    if not text or not re.search(r"<(?:a|img)\b", text, re.I):
+        return text
+    parser = AttachmentPreview()
+    try:
+        parser.feed(text)
+        parser.close()
+    except (AssertionError, ValueError):
+        return "[Anexo]"
+    return "".join(parser.parts).strip()
+
+
+def preview_text(raw):
+    if not raw:
+        return None
+    message = json.loads(raw)
+    text = (display_text(message.get("text")) or "").strip()
+    return text[:180] or ("Fotografia" if message.get("photo_count") else None)
+
+
 def delivery_status(outcome, callback_due):
     if outcome == 1:
         return "delivered"
@@ -200,7 +253,7 @@ def conversations(request: Request, window: Literal["24h", "7d"] = "24h",
     try:
         with connection() as db:
             outcomes = dict(db.execute(
-                """SELECT reply_id, 1 - failed FROM events
+                """SELECT reply_id, (failed = 0 AND COALESCE(status, 0) BETWEEN 200 AND 299) FROM events
                    WHERE kind = 'Callback' AND reply_id IS NOT NULL AND at >= ? ORDER BY id""",
                 (time() - RETENTION,),
             ))
@@ -213,8 +266,10 @@ def conversations(request: Request, window: Literal["24h", "7d"] = "24h",
         "summary": summary,
         "items": [
             {"reply_id": reply_id, "status": status, "created_at": created_at,
-             "preview": preview, "delivery": delivery_status(outcome, callback_due)}
-            for reply_id, status, created_at, outcome, callback_due, preview in rows[:page_size]
+             "conversation_id": conversation_id, "reply_to_message_id": target,
+             "generated_at": finished if status == "completed" else None,
+             "preview": preview_text(raw), "delivery": delivery_status(outcome, callback_due)}
+            for reply_id, status, created_at, outcome, callback_due, finished, conversation_id, target, raw in rows[:page_size]
         ],
         "next_offset": offset + page_size if len(rows) > page_size else None,
     }, headers={"Cache-Control": "no-store"})
@@ -225,25 +280,34 @@ def conversation(reply_id: UUID, request: Request):
     row = request.app.state.reply_jobs.store.get_conversation(str(reply_id))
     if row is None:
         raise HTTPException(404, "Conversa inexistente ou expirada.")
-    status, stored_result, messages, callback_due = row
+    status, stored_result, messages, callback_due, finished = row
     try:
         with connection() as db:
             db.row_factory = sqlite3.Row
             recent = db.execute(
-                """SELECT kind, status, detail, at, failed FROM events
+                """SELECT kind, operation, status, detail, at, failed FROM events
                    WHERE reply_id = ? AND at >= ? AND (failed = 1 OR kind = 'Callback')
                    ORDER BY id DESC""",
                 (str(reply_id), time() - RETENTION),
             ).fetchall()
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(503, "Histórico temporariamente indisponível.") from exc
-    outcome = next((1 - event["failed"] for event in recent if event["kind"] == "Callback"), None)
+    callback = next((event for event in recent if event["kind"] == "Callback"), None)
+    outcome = None
+    if callback is not None:
+        outcome = int(not callback["failed"] and 200 <= (callback["status"] or 0) < 300)
     result = json.loads(stored_result)
+    history = json.loads(messages) if messages is not None else None
+    for message in history or ():
+        message["text"] = display_text(message.get("text"))
     return JSONResponse({
         "reply_id": str(reply_id),
         "status": status,
         "delivery": delivery_status(outcome, callback_due),
-        "messages": json.loads(messages) if messages is not None else None,
+        "messages": history,
+        "conversation_id": result.get("conversation_id"),
+        "reply_to_message_id": result.get("reply_to_message_id"),
+        "generated_at": finished if status == "completed" else None,
         "reply": result.get("reply"),
         "staff_note": result.get("staff_note"),
         "error_code": result.get("error_code"),

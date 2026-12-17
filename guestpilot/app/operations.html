@@ -28,7 +28,7 @@
   #summary strong { display: block; font-size: 1.6rem; }
   #workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; margin-top: 1rem; align-items: start; }
   @media (min-width: 52rem) { #workspace:has(#conversation-detail:not([hidden])) { grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.6fr); } }
-  #conversation-list, #messages { list-style: none; margin: 0; padding: 0; }
+  #conversation-list, :is(#messages, #trigger) { list-style: none; margin: 0; padding: 0; }
   #conversation-list li + li { margin-top: .5rem; }
   .conversation { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: .45rem .75rem; text-align: left; width: 100%; padding: .9rem; border-color: #dce5df; color: #172923; }
   .conversation:hover, .conversation[aria-current="true"] { background: #e8f2ed; border-color: #367e65; }
@@ -42,10 +42,10 @@
   .detail header { align-items: start; }
   .detail header h2 { margin: 0; }
   .detail header p { margin: .25rem 0 0; }
-  #messages li { padding: .65rem .8rem; margin-block: .5rem; border-inline-start: .2rem solid #458464; background: #edf5f0; border-radius: .35rem; }
-  #messages li.host { border-color: #7d8996; background: #f0f3f6; }
-  #messages p, .prose { white-space: pre-wrap; overflow-wrap: anywhere; }
-  #messages p { margin: .35rem 0 0; }
+  :is(#messages, #trigger) li { padding: .65rem .8rem; margin-block: .5rem; border-inline-start: .2rem solid #458464; background: #edf5f0; border-radius: .35rem; }
+  :is(#messages, #trigger) li.host { border-color: #7d8996; background: #f0f3f6; }
+  :is(#messages, #trigger) p, .prose { white-space: pre-wrap; overflow-wrap: anywhere; }
+  :is(#messages, #trigger) p { margin: .35rem 0 0; }
   #diagnostics { margin-top: 1.5rem; }
   #diagnostics summary { font-weight: 650; }
   .table { overflow: auto; }
@@ -55,10 +55,18 @@
   td { overflow-wrap: anywhere; }
   tr.failed td:nth-child(4) { color: #8e2b23; font-weight: 650; }
   [hidden] { display: none; }
+  #generated-reply { background: #eef0ff; border-left: .25rem solid #5856aa; padding: 1rem; border-radius: .4rem; }
+  #history { margin-block: 1rem; border-block: 1px solid #dce5df; padding: 1rem 0; }
+  #messages { max-height: 55vh; overflow: auto; }
+  #conversation-list { max-height: 70vh; overflow: auto; }
+  .detail, .conversation, #summary li { overflow-wrap: anywhere; }
+  .conversation strong { grid-column: 1 / -1; }
+  .internal { background: #fcf6e8; padding: .2rem 1rem; border-radius: .4rem; }
+  @media (max-width: 35rem) { .conversation { grid-template-columns: 1fr; } .badge { justify-self: start; } }
 </style>
 <main>
   <header><strong>GuestPilot</strong><button id="logout" type="button" hidden>Sair</button></header>
-  <h1>Conversas e respostas</h1>
+  <h1>Dashboard</h1>
   <form id="login">
     <label>Token do painel <input id="token" type="password" autocomplete="off" required></label>
     <button class="primary">Entrar</button>
@@ -89,13 +97,21 @@
           <h3>Problemas nesta resposta</h3>
           <ul id="errors"></ul>
         </section>
-        <h3>Mensagens</h3>
+        <h3>Mensagem que originou a resposta</h3>
+        <ol id="trigger"></ol>
+        <h3>Resposta sugerida pelo GuestPilot</h3>
+        <p id="generated-reply" class="prose"></p>
+        <p class="muted">O envio ao OutSystems não confirma o envio ao hóspede.</p>
+        <details id="history">
+        <summary id="history-title">Histórico da conversa</summary>
         <p id="conversation-empty" hidden>O texto desta conversa não está disponível.</p>
         <ol id="messages"></ol>
-        <h3>Resposta do GuestPilot</h3>
-        <p id="generated-reply" class="prose"></p>
-        <h3>Notas da equipa</h3>
+        </details>
+        <section class="internal" id="internal">
+        <h3>Notas internas da equipa</h3>
         <p id="staff-note" class="prose"></p>
+        <div id="tasks"><h3>Tarefas sugeridas</h3><p class="prose" id="task-list"></p></div>
+        </section>
       </article>
     </div>
     <details id="diagnostics">
@@ -116,18 +132,25 @@
   const localTime = new Intl.DateTimeFormat("pt-PT", {
     dateStyle: "short", timeStyle: "medium", timeZone: "Europe/Lisbon"
   });
-  const statuses = {queued: "Em fila", running: "Em processamento", completed: "Concluída", failed: "Falhou"};
+  const statuses = {queued: "Em fila", running: "Em processamento", completed: "Concluída", failed: "Falha na geração"};
   const deliveryLabels = {
-    delivered: "Entregue", failed: "Falha na entrega", retrying: "A repetir entrega",
-    pending: "A aguardar entrega", unconfirmed: "Entrega sem confirmação"
+    delivered: "Enviada ao OutSystems", failed: "Falha na entrega", retrying: "A repetir entrega",
+    pending: "A aguardar entrega", unconfirmed: "Entrega não confirmada"
   };
   const pageSize = 30;
   let token = "", loadSequence = 0, listSequence = 0, detailSequence = 0, offset = 0;
   let selectedReply = null;
+  function requestTitle(item) {
+    return "Conversa " + (item.conversation_id ?? "sem identificação") + " · Pedido " + item.reply_id.slice(0, 8);
+  }
   function clearConversation() {
     detailSequence++;
     selectedReply = null;
     byId("conversation-detail").hidden = true;
+    byId("history").open = false;
+    byId("trigger").replaceChildren();
+    byId("task-list").textContent = "";
+    byId("conversation-title").textContent = "";
     byId("messages").replaceChildren();
     byId("conversation-meta").textContent = "";
     byId("generated-reply").textContent = "";
@@ -152,7 +175,7 @@
       const data = await response.json();
       if (sequence !== listSequence) return;
       byId("summary").replaceChildren(...[
-        ["Respostas geradas", data.summary.generated], ["Entregues", data.summary.delivered], ["Falhas", data.summary.failed]
+        ["Respostas geradas", data.summary.generated], ["Enviadas ao OutSystems", data.summary.delivered], ["Falhas de geração ou envio", data.summary.failed]
       ].map(([label, total]) => {
         const card = document.createElement("li"), number = document.createElement("strong");
         number.textContent = total;
@@ -167,12 +190,15 @@
         button.type = "button";
         button.dataset.replyId = item.reply_id;
         if (item.reply_id === selectedReply) button.setAttribute("aria-current", "true");
-        date.textContent = localTime.format(item.created_at * 1000);
+        const title = document.createElement("strong");
+        title.textContent = requestTitle(item);
+        date.textContent = (item.generated_at ? "Gerada " : "Pedido ") +
+          localTime.format((item.generated_at ?? item.created_at) * 1000);
         preview.className = "preview";
         preview.textContent = item.preview || "Sem pré-visualização";
-        badge.classList.add("badge", item.status === "failed" ? "failed" : item.delivery);
+        badge.classList.add("badge", item.status === "completed" ? item.delivery : item.status);
         badge.textContent = item.status === "completed" ? deliveryLabels[item.delivery] : statuses[item.status];
-        button.append(date, badge, preview);
+        button.append(title, date, badge, preview);
         button.addEventListener("click", () => loadConversation(item.reply_id, true));
         row.append(button);
         return row;
@@ -185,7 +211,7 @@
       byId("dashboard").hidden = false;
       byId("status").textContent = "";
       byId("conversation-status").textContent = data.items.length
-        ? `${offset + 1}–${offset + data.items.length} respostas · hora de Lisboa`
+        ? `${offset + 1}–${offset + data.items.length} pedidos · hora de Lisboa`
         : (byId("filter").checked ? "Sem falhas neste período." : "Sem conversas neste período.");
     } catch {
       if (sequence === listSequence) byId(byId("dashboard").hidden ? "status" : "conversation-status").textContent
@@ -209,9 +235,12 @@
       const data = await response.json();
       if (sequence !== detailSequence) return;
       const state = statuses[data.status] || data.status;
-      byId("conversation-meta").textContent = data.status === "completed" ? deliveryLabels[data.delivery] : state;
+      byId("conversation-title").textContent = requestTitle(data);
+      const status = data.status === "completed" ? deliveryLabels[data.delivery] : state;
+      byId("conversation-meta").textContent = "Estado: " + status + (data.generated_at
+        ? " · Gerada em " + localTime.format(data.generated_at * 1000) + " (Lisboa)" : "");
       const errors = data.errors.map(event => {
-        const type = event.kind === "Callback" ? "Entrega ao PMS" : event.kind === "Resposta" ? "Geração" : event.operation;
+        const type = event.kind === "Callback" ? "Envio ao OutSystems" : event.kind === "Resposta" ? "Geração" : event.operation;
         const code = event.status ? " (HTTP " + event.status + ")" : "";
         return localTime.format(event.at * 1000) + " · " + type + code + (event.detail ? " · " + event.detail : "");
       });
@@ -227,7 +256,9 @@
         else button.removeAttribute("aria-current");
       }
       byId("conversation-empty").hidden = data.messages !== null;
-      byId("messages").replaceChildren(...(data.messages || []).map(message => {
+      const messages = data.messages || [];
+      const trigger = messages.find(m => m.sender === "G" && m.message_id === data.reply_to_message_id);
+      function renderMessage(message) {
         const item = document.createElement("li"), heading = document.createElement("strong");
         if (message.sender !== "G") item.className = "host";
         const when = message.sent_at ? " · " + localTime.format(new Date(message.sent_at)) : "";
@@ -242,9 +273,18 @@
           item.append(photos);
         }
         return item;
-      }));
-      byId("generated-reply").textContent = data.reply?.text ?? (data.error_code ? "Falha " + data.error_code : "—");
-      byId("staff-note").textContent = data.staff_note || "—";
+      }
+      const history = messages.filter(message => message !== trigger);
+      byId("trigger").replaceChildren(trigger ? renderMessage(trigger) : "Mensagem não disponível neste registo.");
+      byId("history-title").textContent = "Histórico da conversa (" + history.length + ")";
+      byId("messages").replaceChildren(...history.map(renderMessage));
+      byId("generated-reply").textContent = data.reply?.text ??
+        (data.status === "failed" ? "Não foi possível gerar a resposta." : "A preparar resposta…");
+      const [note, tasks] = (data.staff_note || "").split("\nTarefas sugeridas\n");
+      byId("internal").hidden = !data.staff_note;
+      byId("staff-note").textContent = note;
+      byId("tasks").hidden = !tasks;
+      byId("task-list").textContent = tasks || "";
       byId("conversation-detail").hidden = false;
       if (focus) byId("conversation-title").focus();
     } catch {

@@ -39,6 +39,10 @@ UNIT = {
 
 async def post(path, chunks=(), token=None, declared_length=None):
     """Call the ASGI app and measure how many times it requests the body."""
+    return await exchange(path, chunks, token, declared_length, count_reads=True)
+
+
+async def exchange(path, chunks, token, declared_length=None, method="POST", count_reads=False):
     headers = [(b"content-type", b"application/json")]
     if token is not None:
         headers.append((b"authorization", token.encode()))
@@ -60,11 +64,12 @@ async def post(path, chunks=(), token=None, declared_length=None):
 
     await app({
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
-        "method": "POST", "scheme": "https", "path": path, "root_path": "",
+        "method": method, "scheme": "https", "path": path, "root_path": "",
         "query_string": urlencode(QUERY if path == REPLY else {}).encode(),
         "server": ("test.invalid", 443), "client": ("127.0.0.1", 12345), "headers": headers, "state": {},
     }, receive, send)
-    return responses[0]["status"], calls
+    body = b"".join(message.get("body", b"") for message in responses)
+    return responses[0]["status"], calls if count_reads else body
 
 
 class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
@@ -109,6 +114,153 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
                 payload = json.dumps({"Messages": [{"message_id": "m", "sender": "G", "text": "Hello"}]}).encode()
                 self.assertEqual(await post(REPLY, [payload], f"Bearer {TOKEN}", len(payload)), (202, 1))
 
+
+    async def test_outsystems_round_trip(self):
+        import requests
+        from threading import Event
+
+        dashboard = "synthetic-dashboard-token-for-testing"
+        callback = "https://callback.invalid/replies"
+        draft = "We can arrange a high chair for your stay."
+        messages = [
+            {"message_id": "M103", "sender": "G", "sent_at": "2027-01-02T15:40:00+01:00",
+             "text": "Could you also leave a high chair?"},
+            {"message_id": "M101", "sender": "G", "sent_at": "2027-01-01T14:30:00Z",
+             "text": "Is there a cot in the apartment?"},
+            {"message_id": "M102", "sender": "H", "sent_at": "2027-01-02T14:35:00Z",
+             "text": "We can provide a cot."},
+        ]
+        payload = {"Messages": messages, "n_children": 1, "cot_requested": True}
+        calls = []
+        release = Event()
+
+        def generate(context, photo):
+            if not release.wait(5):
+                raise TimeoutError()
+            return draft
+
+        def send(request, **kwargs):
+            calls.append(request)
+            response = requests.Response()
+            response.status_code = 204
+            response._content_consumed = True
+            return response
+
+        async def api(path, body=None, token=TOKEN, expected=200):
+            chunks = [json.dumps(body).encode()] if body is not None else [b""]
+            status, data = await exchange(path, chunks, f"Bearer {token}", method="GET" if body is None else "POST")
+            self.assertEqual(status, expected, data)
+            return json.loads(data)
+
+        with patch.dict(os.environ, {"PMS_CALLBACK_URL": callback, "PMS_CALLBACK_TOKEN": "callback-test",
+                                    "GUESTPILOT_DASHBOARD_TOKEN": dashboard}), \
+             patch.dict(QUERY, conversation_id="C123", booking_id="B456", apt_id="APT-01"), \
+             patch.object(reply_context, "generate_reply", side_effect=generate), \
+             patch.object(reply_context, "verify_reply_language", return_value=[]), \
+             patch.object(requests.Session, "send", side_effect=send):
+            async with app.router.lifespan_context(app):
+                self.assertEqual(await api("/health"), {"status": "ok"})
+                await api("/health", token="wrong", expected=401)
+                await api("/ops/conversations", expected=401)
+                await api(UNITS, [UNIT | {"PropertyCode": "APT-01", "Parking_IsAvailableFrom": "2027-01-01"}])
+                try:
+                    accepted = await api(REPLY, payload, expected=202)
+                    self.assertEqual(accepted["status"], "queued")
+                    self.assertEqual(accepted["reply_to_message_id"], "M103")
+                    job = accepted["reply_id"]
+                    detail = "/ops/conversations/" + job
+                    self.assertEqual((await api(detail, token=dashboard))["delivery"], "pending")
+                    self.assertFalse(calls)
+                finally:
+                    release.set()
+                async with asyncio.timeout(10):
+                    while (record := await api(detail, token=dashboard))["delivery"] != "delivered":
+                        await asyncio.sleep(.05)
+                result = await api("/api/v1/chatbot_GetReply/" + job)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["reply"], {"sender": "H", "text": draft})
+                self.assertEqual(len(calls), 1)
+                self.assertEqual((calls[0].method, calls[0].url), ("POST", callback))
+                self.assertEqual(calls[0].headers["Authorization"], "Bearer callback-test")
+                self.assertEqual(json.loads(calls[0].body), result)
+                self.assertEqual(record["reply"], result["reply"])
+                self.assertEqual(record["reply_to_message_id"], "M103")
+                self.assertEqual([m["message_id"] for m in record["messages"]], ["M101", "M102", "M103"])
+                listing = await api("/ops/conversations", token=dashboard)
+                self.assertEqual(listing["items"][0]["preview"], messages[0]["text"])
+                self.assertEqual(listing["summary"], {"generated": 1, "delivered": 1, "failed": 0})
+
+    async def test_reply_contract(self):
+        guest = {"message_id": "g", "sender": "G", "text": "Olá"}
+        host = {"message_id": "h", "sender": "H", "text": "Boa tarde"}
+        earlier = "2027-01-02T15:00:00.0000001+01:00"
+        later = "2027-01-02T14:00:00.0000002Z"
+        with patch("app.reply_manager.build_reply", return_value=ReplyResponse(reply="Hello", staff_note="")):
+            async with app.router.lifespan_context(app):
+                auth = f"Bearer {TOKEN}"
+                await post(UNITS, [json.dumps([UNIT]).encode()], auth)
+                for params, messages, expected in [
+                    ({"apt_id": "  "}, [guest], 422),
+                    ({"n_guests": 0}, [guest], 422),
+                    ({}, [], 422),
+                    ({}, [guest, host], 422),
+                    ({}, [guest | {"text": " "}], 422),
+                    ({}, [guest, guest], 422),
+                    ({}, [guest | {"sent_at": earlier}, host | {"sent_at": later}], 422),
+                    ({}, [guest | {"sent_at": later}, host | {"sent_at": later}], 422),
+                    ({}, [guest | {"sent_at": later}, host | {"sent_at": None}], 422),
+                    ({"apt_id": " TEST "}, [host, guest], 202),
+                    ({}, [guest | {"sent_at": later}, host | {"sent_at": earlier}], 202),
+                ]:
+                    with self.subTest(params=params, messages=messages), patch.dict(QUERY, params):
+                        payload = json.dumps({"Messages": messages}).encode()
+                        self.assertEqual((await post(REPLY, [payload], auth))[0], expected)
+
+    def test_partial_timestamp_order(self):
+        from app.reply_manager import CreateReplyRequest
+        messages = [
+            {"message_id": "a", "sender": "G", "sent_at": "2027-01-02T14:01:00Z"},
+            {"message_id": "b", "sender": "H"},
+            {"message_id": "c", "sender": "H", "sent_at": "2027-01-02T15:00:00+01:00"},
+            {"message_id": "d", "sender": "G", "sent_at": "2027-01-02T14:00:00Z"},
+        ]
+        ordered = CreateReplyRequest(Messages=messages).messages
+        self.assertEqual([m.message_id for m in ordered], ["c", "b", "d", "a"])
+
+    def test_dashboard_request_snapshots(self):
+        from app import operations
+        from app.reply_database import ReplyStore
+        from types import SimpleNamespace
+        from uuid import uuid4
+
+        store = ReplyStore()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(reply_jobs=SimpleNamespace(store=store))))
+        messages = [{"message_id": "a", "sender": "G", "text": "Parking?"},
+                    {"message_id": "b", "sender": "H", "text": "Yes"},
+                    {"message_id": "c", "sender": "G", "text": 'Here <a href="secret"><img src="secret"></a>'}]
+        ids = [str(uuid4()) for _ in range(3)]
+        for job, target in zip(ids, ["a", "c", "missing"]):
+            result = json.dumps(dict(conversation_id="same", reply_to_message_id=target,
+                                     reply={"text": "Draft " + target}, staff_note="Internal"))
+            store.insert(job, job, result, "{}", False, conversation=json.dumps(messages))
+            store.claim_generation()
+            store.finish_generation(job, "completed", result)
+        operations.record_event("Callback", "test", 204, reply_id=ids[0])
+        operations.record_event("API", "chatbot_GetReply", 200, reply_id=ids[1])
+        operations.record_event("Callback", "test", 500, True, reply_id=ids[2])
+        data = json.loads(operations.conversations(request).body)
+        self.assertEqual(data["summary"], {"generated": 3, "delivered": 1, "failed": 1})
+        rows = {item["reply_id"]: item for item in data["items"]}
+        self.assertEqual([rows[j]["preview"] for j in ids], ["Parking?", "Here [Anexo]", None])
+        self.assertEqual([rows[j]["delivery"] for j in ids], ["delivered", "unconfirmed", "failed"])
+        for job in ids:
+            detail = json.loads(operations.conversation(job, request).body)
+            self.assertEqual(detail["generated_at"], rows[job]["generated_at"])
+            self.assertTrue(detail["generated_at"])
+            self.assertEqual(detail["reply"]["text"], "Draft " + rows[job]["reply_to_message_id"])
+            self.assertNotIn("secret", str(detail))
+        self.assertEqual(operations.delivery_status(None, 1), "pending")
+        self.assertEqual(operations.delivery_status(0, 1), "retrying")
 
     async def test_configured_limit_preserves_large_conversation_and_photos(self):
         self.addCleanup(setattr, app.state, "reply_body_limit", None)

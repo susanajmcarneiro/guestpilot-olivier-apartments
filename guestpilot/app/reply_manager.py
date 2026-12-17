@@ -26,7 +26,7 @@ from uuid import UUID, uuid4
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import (
-    AliasChoices, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema, field_validator, model_validator,
+    AliasChoices, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, PrivateAttr, WithJsonSchema, field_validator, model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 
@@ -82,6 +82,26 @@ class ConversationMessage(BaseModel):
     photo_base64: SkipJsonSchema[Photo | None] = None
     photos_base64: list[Photo] | None = Field(default=None, max_length=MAX_PHOTOS)
 
+    # datetime keeps only six fractional digits. OutSystems may supply more.
+    _fraction_tail: str = PrivateAttr(default="")
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def retain_precision(cls, data, handler):
+        message = handler(data)
+        if isinstance(data, dict) and message.sent_at is not None:
+            fraction = re.search(r"\.([0-9]+)", data["sent_at"])
+            if fraction:
+                message._fraction_tail = fraction[1][6:].rstrip("0")
+        return message
+
+    def recorded_time(self):
+        if self.sent_at is None:
+            return None
+        if not self._fraction_tail:
+            return self.sent_at.isoformat()
+        return self.sent_at.isoformat(timespec="microseconds").replace("+00:00", self._fraction_tail + "+00:00")
+
     @field_validator("sent_at", mode="before")
     @classmethod
     def validate_timestamp(cls, value):
@@ -129,7 +149,7 @@ class CreateReplyRequest(BaseModel):
     def check_thread(self):
         # Keep undated messages in their submitted slots.
         dated = sorted((message for message in self.messages if message.sent_at is not None),
-                       key=lambda message: message.sent_at)
+                       key=lambda message: (message.sent_at, message._fraction_tail))
         dated_messages = iter(dated)
         self.messages = [next(dated_messages) if message.sent_at is not None else message
                          for message in self.messages]
@@ -402,7 +422,7 @@ def enqueue_reply_job(queue, payload, reservation, apartment, fingerprint, inlin
         {
             "message_id": str(message.message_id),
             "sender": message.sender,
-            "sent_at": message.sent_at.isoformat() if message.sent_at is not None else None,
+            "sent_at": message.recorded_time(),
             "text": message.text,
             "photo_count": len(inline_photos.get(index, ())),
         }

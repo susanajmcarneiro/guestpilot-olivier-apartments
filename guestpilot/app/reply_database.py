@@ -82,14 +82,12 @@ class ReplyStore:
                 FROM period
             """, parameters).fetchone()
             rows = db.execute(period + """
-                SELECT id, status, created_at, delivered, callback_due,
-                       (SELECT CASE WHEN trim(message.value ->> 'text') != ''
-                                    THEN substr(message.value ->> 'text', 1, 180)
-                                    WHEN message.value ->> 'photo_count' > 0 THEN 'Fotografia enviada'
-                               END
-                        FROM json_each(conversation) AS message
+                SELECT id, status, created_at, delivered, callback_due, finished_at,
+                       result ->> 'conversation_id', result ->> 'reply_to_message_id',
+                       (SELECT message.value FROM json_each(conversation) AS message
                         WHERE message.value ->> 'sender' = 'G'
-                        ORDER BY message.key DESC LIMIT 1)
+                          AND message.value ->> 'message_id' = CAST(period.result ->> 'reply_to_message_id' AS TEXT)
+                        LIMIT 1)
                 FROM period WHERE failed = 1 OR ? = 0
                 ORDER BY COALESCE(finished_at, created_at) DESC, id LIMIT ? OFFSET ?
             """, (*parameters, failures, limit, offset)).fetchall()
@@ -99,7 +97,7 @@ class ReplyStore:
         cutoff = time() - RETENTION_SECONDS
         with self.connect() as db:
             return db.execute(
-                """SELECT status, result, conversation, callback_due FROM reply_jobs
+                """SELECT status, result, conversation, callback_due, finished_at FROM reply_jobs
                    WHERE id = ? AND COALESCE(finished_at, created_at) > ?""",
                 (reply_id, cutoff),
             ).fetchone()
