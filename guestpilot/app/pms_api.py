@@ -66,6 +66,12 @@ async def validation_error(request, exc):
     errors = exc.errors()
     request.state.operation_detail = operations.validation_detail(errors)
     if hasattr(request.state, "reply_labels"):
+        request.state.capture.issues = [
+            {"loc": [part if isinstance(part, int) or part in operations.KNOWN_FIELDS else "?"
+                     for part in error["loc"][:8]], "type": error["type"],
+             "msg": operations.rejection_context.redact(api_validation_message(error)[:300], contact=True)}
+            for error in errors[:8]
+        ]
         for error in errors:
             cause = error.get("ctx", {}).get("error")
             if hasattr(cause, "submitted_index"):

@@ -89,7 +89,10 @@
   .rejection[aria-expanded="true"] { border-color: #bc6726; background: #fff9f7; }
   .inspection { padding: .8rem; background: white; border-radius: .5rem; overflow-wrap: anywhere; }
   .inspection > p { margin: .25rem 0; }
-  .inspection summary { color: #4a6156; font-size: .9rem; }
+  .inspection pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto;
+    background: #f3f6f4; color: #19382c; padding: .8rem; border-radius: .4rem; }
+  .inspection details { margin: .6rem 0; }
+  .inspection summary { cursor: pointer; color: #4a6156; font-size: .9rem; }
   .submitted { list-style: none; padding: 0; }
   .submitted li { padding: .9rem; margin-bottom: .7rem; border-radius: .5rem; background: #f3f4f4; }
   .submitted .guest { background: #edf5f0; border-left: .25rem solid #458464; }
@@ -264,6 +267,48 @@
     }
     return item;
   }
+  function requestDetails(info) {
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = "Pedido original do PMS · " + info.bytes + " bytes";
+    details.append(title);
+    function line(tag, text) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      details.append(node);
+      return node;
+    }
+    for (const issue of info.issues) {
+      line("p", issue.loc.join(".") + " · " + issue.msg + " (" + issue.type + ")");
+    }
+    line("p", "Dados sensíveis ocultos · Fotografias indicadas pelo tamanho.").className = "muted";
+    if (info.truncated) line("strong", "Pedido parcial. Alguns dados excederam o limite de registo.");
+    function block(label, value, json = true) {
+      line("h4", label);
+      const pre = line("pre", json ? JSON.stringify(value, null, 2) : value);
+      const button = line("button", json ? "Copiar JSON" : "Copiar texto");
+      button.type = "button";
+      button.setAttribute("aria-label", button.textContent + " · " + label);
+      button.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(pre.textContent);
+          button.textContent = "Copiado";
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          button.textContent = "Texto selecionado · Use ⌘C ou Ctrl+C";
+        }
+      });
+    }
+    block("Parâmetros da URL", info.query);
+    if ("body" in info) block("Corpo do pedido", info.body);
+    else if (!info.bytes) line("p", "Corpo do pedido vazio.");
+    else if ("preview" in info) block("Corpo não interpretado · Valores ocultos", info.preview, false);
+    return details;
+  }
   function inlineInspection(button, id, container, diagnostic = false) {
     const label = document.createElement("span");
     label.className = "reference";
@@ -299,6 +344,7 @@
         const data = await response.json();
         if (!section.isConnected) return;
         section.replaceChildren();
+        if (data.request) section.append(requestDetails(data.request));
         const submission = data.submission;
         if (submission?.count) {
           const note = document.createElement("p"), list = document.createElement("ol");

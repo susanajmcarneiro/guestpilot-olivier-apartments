@@ -9,7 +9,7 @@ from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
 from app.operations import clean_label, request_labels
-from app.rejection_context import project
+from app.rejection_context import RequestCapture, project
 from app.reply_context import bearer, require_pms_token
 
 
@@ -88,9 +88,16 @@ def finite_json_number(value):
 
 
 class ExportRequest(Request):
+    async def body(self):
+        raw = await super().body()
+        if hasattr(self.state, "capture"):
+            self.state.capture.raw = raw
+        return raw
+
     async def json(self):
         value = await self.decode_body()
         if hasattr(self.state, "reply_labels"):
+            self.state.capture.body = value
             self.state.reply_labels.update(request_labels(value))
             if isinstance(value, dict):
                 self.state.submitted_messages = project(value.get("Messages"))
@@ -126,6 +133,7 @@ class ExportRoute(APIRoute):
             # FastAPI reads the body before resolving route dependencies.
             require_pms_token(await bearer(request))
             if self.operation_id == "Chatbot_CreateReply":
+                request.state.capture = RequestCapture(request.query_params)
                 request.state.reply_labels = {
                     key: value for key in ("apt_id", "conversation_id")
                     if len(request.query_params.getlist(key)) == 1

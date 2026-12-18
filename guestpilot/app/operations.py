@@ -225,7 +225,7 @@ def rejection_labels(labels):
 
 
 def record_event(kind, operation, status=None, failed=False, detail="", reply_id=None, labels=None,
-                 submitted=None, at=None):
+                 submitted=None, at=None, capture=None):
     payload = None
     if kind == "API" and operation == "Chatbot_CreateReply" and failed:
         try:
@@ -235,13 +235,27 @@ def record_event(kind, operation, status=None, failed=False, detail="", reply_id
             logger.warning("GuestPilot could not prepare rejection labels.")
         if status not in (401, 403, 413):
             labels["history_state"] = "no_list"
+            info = None
+            if capture is not None:
+                try:
+                    info = capture.diagnostic()
+                    if len(json.dumps(info).encode()) > rejection_context.MAX_SNAPSHOT // 2:
+                        info.pop("body", None)
+                        info["truncated"] = True
+                except Exception:
+                    logger.warning("GuestPilot could not prepare PMS diagnostics.")
             if submitted is not None:
                 try:
-                    payload = rejection_context.snapshot(submitted)
+                    reserved = len(json.dumps(info).encode()) + 64 if info else 0
+                    payload = rejection_context.snapshot(submitted, rejection_context.MAX_SNAPSHOT - reserved)
                     labels["history_state"] = "saved" if payload else "failed"
                 except Exception:
                     labels["history_state"] = "failed"
                     logger.warning("GuestPilot could not prepare rejection history.")
+            if info:
+                bundle = json.loads(payload) if payload else {}
+                bundle["request"] = info
+                payload = json.dumps(bundle, ensure_ascii=False).encode()
     try:
         with connection() as db:
             cursor = db.execute(
@@ -275,14 +289,15 @@ async def record_api(request: Request, call_next):
     except Exception as exc:
         await run_in_threadpool(record_event, "API", operation, 500, True, type(exc).__name__,
                                 labels=getattr(request.state, "reply_labels", None),
-                                submitted=getattr(request.state, "submitted_messages", None), at=started)
+                                submitted=getattr(request.state, "submitted_messages", None), at=started,
+                                capture=getattr(request.state, "capture", None))
         raise
     await run_in_threadpool(
         record_event, "API", operation, response.status_code, response.status_code >= 400,
         getattr(request.state, "operation_detail", ""), getattr(request.state, "operation_reply_id", None),
         getattr(request.state, "reply_labels", None) if response.status_code >= 400 else None,
         getattr(request.state, "submitted_messages", None) if response.status_code >= 400 else None,
-        started,
+        started, getattr(request.state, "capture", None) if response.status_code >= 400 else None,
     )
     return response
 
@@ -445,11 +460,13 @@ def rejected_request(event_id: int):
         raise HTTPException(404, "Pedido inexistente ou expirado.")
     labels = json.loads(row["labels"] or "{}")
     state = labels.pop("history_state", None)
+    bundle = json.loads(row["payload"]) if row["payload"] else {}
+    diagnostic = bundle.pop("request", None)
     return JSONResponse({
         **labels, "event_id": row["id"], "created_at": row["at"],
         "reason": rejection_reason(row), "http_status": row["status"],
-        "submission": json.loads(row["payload"]) if row["payload"] else None,
-        "history_note": None if row["payload"] else unavailable_history(row["status"], state),
+        "submission": bundle or None, "request": diagnostic,
+        "history_note": None if bundle else unavailable_history(row["status"], state),
     }, headers={"Cache-Control": "no-store"})
 
 

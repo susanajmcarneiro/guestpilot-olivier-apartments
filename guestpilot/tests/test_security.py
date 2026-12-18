@@ -438,15 +438,48 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
         data = await self.rejection(422, b'{"Messages":[]}')
         self.assertEqual(data["submission"], {"count": 0, "messages": []})
 
+    async def test_rejected_request_diagnostics(self):
+        for body in ({"Messages": []}, {"Messages": None}, {"messages": []}, {}, [1]):
+            data = await self.rejection(422, json.dumps(body).encode())
+            info = data["request"]
+            self.assertEqual(info["body"], body)
+            self.assertEqual(info["query"], {k: str(v) for k, v in QUERY.items()})
+            self.assertTrue(info["issues"][0]["msg"])
+            self.assertFalse(info["truncated"])
+        with patch.dict(QUERY, {"api_key": "do-not-store"}):
+            data = await self.rejection(422, b'{"Extra":{"accessToken":"hidden-value","Flag":false},"Messages":[]}')
+            self.assertFalse(data["request"]["body"]["Extra"]["Flag"])
+            self.assertNotIn("do-not-store", str(data))
+            self.assertNotIn("hidden-value", str(data))
+            self.assertEqual(data["request"]["issues"][0]["loc"], ["body", "Messages"])
+
+    async def test_request_limits_and_duplicate_parameters(self):
+        from app.rejection_context import RequestCapture
+        from starlette.datastructures import QueryParams
+        capture = RequestCapture(QueryParams("apt_id=123456789&apt_id=002"))
+        self.assertEqual(capture.diagnostic()["query"]["apt_id"], ["123456789", "002"])
+        body = {"Messages": [], "Extra": "x " * 50000}
+        data = await self.rejection(422, json.dumps(body).encode())
+        self.assertTrue(data["request"]["truncated"])
+        self.assertEqual(data["request"]["body"]["Messages"], [])
+        self.assertLess(len(data["request"]["body"]["Extra"]), 17000)
+        data = await self.rejection(422, b'{"Messages":[],"Messages":null}')
+        self.assertEqual(data["request"]["preview"].count('"Messages"'), 2)
+        data = await self.rejection(422, b'')
+        self.assertEqual(data["request"]["bytes"], 0)
+
     async def test_rejection_unavailable_and_oversize(self):
         data = await self.rejection(422, b'{"Messages":[{"text":"sensitive')
         self.assertIsNone(data["submission"])
         self.assertNotIn("sensitive", str(data))
+        self.assertIn('"Messages"', data["request"]["preview"])
         data = await self.rejection(413, b'{"Messages":[]}', size=BODY_LIMITS["Chatbot_CreateReply"] + 1)
         self.assertIsNone(data["submission"])
+        self.assertIsNone(data["request"])
         data = await self.rejection(401, b'{"Messages":[]}', key="wrong")
         self.assertIsNone(data["submission"])
         self.assertNotIn("apt_id", data)
+        self.assertIsNone(data["request"])
 
     async def test_rejection_photo_limit_after_decoding(self):
         from app import operations
@@ -486,6 +519,8 @@ class RequestSecurityTest(unittest.IsolatedAsyncioTestCase):
             dict(message_id="b", sender="H", text="Hello\nAuthorization: Bearer secret-value\npassword: private-pass\n" + TOKEN),
         ]
         data = await self.rejection(422, json.dumps({"Messages": messages, "api_key": "unknown-extra"}).encode())
+        sizes = data["request"]["body"]["Messages"][0]["photos_base64"]
+        self.assertIn(str(len(photo)), sizes[0])
         first, last = data["submission"]["messages"]
         self.assertEqual(first["photo_count"], 2)
         self.assertEqual(len(first["previews"]), 1)

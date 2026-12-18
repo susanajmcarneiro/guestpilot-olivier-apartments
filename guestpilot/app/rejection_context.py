@@ -1,4 +1,4 @@
-"""Bounded, allowlisted diagnostics for authenticated Chatbot_CreateReply failures."""
+"""Bounded, redacted diagnostics for authenticated Chatbot_CreateReply failures."""
 
 import base64
 import json
@@ -81,12 +81,12 @@ def thumbnail(encoded):
         return None
 
 
-def snapshot(projected):
+def snapshot(projected, limit=MAX_SNAPSHOT):
     if projected is None:
         return None
     count, items = projected
     messages = []
-    remaining = MAX_SNAPSHOT - 1024
+    remaining = limit - 1024
     scan_budget = MAX_SNAPSHOT
     # Reserve space for the actual last item even when an earlier message is huge.
     for index, fields, photos, candidates in reversed(items):
@@ -129,3 +129,89 @@ def snapshot(projected):
             break
     return json.dumps({"count": count, "messages": list(reversed(messages))},
                       ensure_ascii=False).encode()
+
+
+# Keep request data in memory until the outcome is known. Only failed requests
+# are sanitised and persisted, together with the existing conversation snapshot.
+SENSITIVE_KEY = re.compile(
+    r"auth|token|key|password|passwd|passcode|secret|senha|palavrapasse|contraseña|"
+    r"cookie|credential|signature|pin$|accesscode|doorcode|wifi|códigodeacesso|"
+    r"cardnumber|cvv|passport|email|phone|mobile|telefone|telemóvel|session|bearer|pwd"
+)
+UNPARSED = object()
+
+
+class RequestCapture:
+    def __init__(self, query):
+        self.query = {}
+        for key, value in query.multi_items():
+            if key not in self.query:
+                self.query[key] = value
+            elif isinstance(self.query[key], list):
+                self.query[key].append(value)
+            else:
+                self.query[key] = [self.query[key], value]
+        self.raw = b""
+        self.body = UNPARSED
+        self.issues = []
+
+    def diagnostic(self):
+        budget = 100_000
+        truncated = False
+
+        def clean(value, depth=0, photo=False, identifier=False):
+            nonlocal budget, truncated
+            budget -= 16
+            if depth > 16 or budget <= 0:
+                truncated = True
+                return "[omitido]"
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    if budget <= 0:
+                        truncated = True
+                        break
+                    budget -= len(key)
+                    name = re.sub(r"[\W_]", "", key[:256].casefold())
+                    safe_key = redact(key[:256], contact=True) if len(key) <= 256 else MASK
+                    if safe_key in result:
+                        safe_key += f" ({len(result)})"
+                    if len(key) > 256 or SENSITIVE_KEY.search(name):
+                        result[safe_key] = MASK
+                    else:
+                        result[safe_key] = clean(item, depth + 1, photo or "base64" in name,
+                                                 name in {"conversationid", "bookingid", "aptid", "messageid"})
+                return result
+            if isinstance(value, list):
+                result = []
+                for item in value:
+                    if budget <= 0:
+                        truncated = True
+                        break
+                    result.append(clean(item, depth + 1, photo, identifier))
+                return result
+            if isinstance(value, str):
+                if photo:
+                    return f"[Base64 · {len(value)} caracteres]"
+                limit = min(budget, 16384)
+                budget -= min(limit, len(value))
+                if len(value) > limit:
+                    truncated = True
+                    return redact(value[:limit], contact=True) + "…"
+                return redact(value, contact=not identifier)
+            return value
+
+        info = {"query": clean(self.query), "bytes": len(self.raw), "issues": self.issues}
+        if self.body is UNPARSED:
+            # Untrusted syntax cannot be redacted reliably. Show punctuation
+            # and recognised field names, masking even unterminated strings.
+            sample = self.raw[:8192].decode("utf-8", "replace")
+            truncated |= len(self.raw) > 8192
+            info["preview"] = re.sub(
+                r'("(?i:Messages|message_id|sender|sent_at|text|photos?_base64|n_children)"(?=\s*:))|'
+                r'"(?:[^"\\]|\\.)*"?|[^\s{}\[\],:"]+',
+                lambda match: match[1] or MASK, sample)
+        else:
+            info["body"] = clean(self.body)
+        info["truncated"] = truncated
+        return info

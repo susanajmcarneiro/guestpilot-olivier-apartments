@@ -91,12 +91,13 @@ Escolhe as últimas 24 horas ou os últimos 7 dias. Clica em **Falhas** para ver
 ### Inspecionar pedidos rejeitados
 
 - Em **Falhas**, clica em **Ver detalhes**. No diagnóstico técnico, usa **Ver pedido**. Clica em **Recolher** para fechar.
+- Em **Pedido original do PMS**, consulta os parâmetros da URL, o corpo JSON e até oito erros de validação. Usa **Copiar JSON** em cada bloco. A cópia preserva os nomes e tipos recebidos antes da validação. O painel substitui as fotos em Base64 pelo seu tamanho e assinala cortes. Para JSON ilegível mostra apenas a estrutura dos primeiros 8192 bytes, com valores ocultos.
 - A lista conserva a ordem e as datas enviadas. O destaque final indica a última posição da lista. Se a validação identificar um anfitrião como autor da mensagem mais recente, o painel assinala também essa posição.
 - **Privacidade** · Só o detalhe autenticado mostra a conversa. O painel oculta ligações, credenciais reconhecidas e contactos detetados. A filtragem automática não garante a remoção de todos os dados pessoais. Não envies credenciais nas mensagens.
 - **Anexos** · Até quatro miniaturas JPEG por pedido, com 160 píxeis de lado máximo. Só se processam imagens locais até 512 KiB de Base64, 2 megapíxeis e 4096 píxeis por lado. As restantes contam como anexos sem miniatura.
 - **Limites do diagnóstico** · Até 1000 mensagens, 65 536 caracteres por texto e 512 KiB por pedido. O painel indica omissões e conserva a posição final. Estes limites não restringem a API.
 - **Retenção** · Até sete dias ou 10 000 eventos. As conversas rejeitadas ocupam até 32 MiB no total. Ao atingir o limite, as mais antigas deixam de estar disponíveis.
-- **Sem histórico** · Pedidos anteriores à atualização, JSON ilegível, falhas de autenticação e erros HTTP 413 não têm uma conversa recuperável.
+- **Sem histórico** · A cópia do pedido só existe para novas falhas autenticadas de Chatbot_CreateReply a partir da versão 1.0.18. Respostas 401, 403 e 413 ficam sem cópia. Se usares um painel assinado anterior, abre `/ops?bundled=true` para ver o painel incluído na versão.
 
 Consulta o [guia de atualização do painel no Mac](DASHBOARD.md) para publicar uma interface assinada sem reconstruir a imagem.
 
